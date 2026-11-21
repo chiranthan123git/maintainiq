@@ -1,0 +1,48 @@
+========================================================================
+AI4I 2020 - Predictive Maintenance Stage 2 Evaluation Report
+========================================================================
+Dataset : ai4i2020.csv (10000 rows x 14 columns)
+Features used as predictors: ['Air temperature [K]', 'Process temperature [K]', 'Rotational speed [rpm]', 'Torque [Nm]', 'Tool wear [min]', 'Type']
+Excluded features          : ['UDI', 'Product ID', 'TWF', 'HDF', 'PWF', 'OSF', 'RNF']
+Split                      : stratified 80/20 (random_state=42)
+Train failures             : 271 / 8000 (0.034)
+Test  failures             : 68 / 2000 (0.034)
+
+Preprocessing
+--------------------------------------------------
+- Categorical feature 'Type' encoded with OneHotEncoder(handle_unknown='ignore').
+- Numerical features standardised with StandardScaler.
+- Test set (~20% of records) was never seen during model fitting.
+
+Training notes
+--------------------------------------------------
+- Logistic Regression used class_weight='balanced'.
+- Random Forest used class_weight='balanced' (native class-imbalance strategy).
+- No SMOTE, no XGBoost/LightGBM.
+
+Metrics comparison
+--------------------------------------------------
+Metric         |  Logistic Regression |        Random Forest
+--------------------------------------------------------------
+Accuracy       |               0.8245 |               0.9735
+Precision      |               0.1418 |               0.5824
+Recall         |               0.8235 |               0.7794
+F1-score       |               0.2419 |               0.6667
+ROC-AUC        |               0.9070 |               0.9669
+PR-AUC         |               0.3818 |               0.7543
+
+Explanation of the results
+--------------------------------------------------
+Because the dataset is highly imbalanced (only 339/10000 records are failures), accuracy alone can be misleading. We report Precision, Recall, F1-score, ROC-AUC and PR-AUC alongside accuracy to judge how well each model detects real failures while limiting false alarms.
+
+Logistic Regression baseline:
+  Precision: 0.1418, Recall: 0.8235, F1-score: 0.2419,
+  ROC-AUC: 0.9070, PR-AUC: 0.3818.
+
+Random Forest:
+  Precision: 0.5824, Recall: 0.7794, F1-score: 0.6667,
+  ROC-AUC: 0.9669, PR-AUC: 0.7543.
+
+The confusion matrix shows true negatives / false positives / false negatives /
+true positives. The diagonal cells are correct predictions; off-diagonal cells
+are errors (missed failures or false alarms).
