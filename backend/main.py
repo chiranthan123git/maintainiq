@@ -34,7 +34,8 @@ MODEL_PATH = PROJECT_ROOT / "models" / "rf_pipeline.joblib"
 # React development server (Vite default port).
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
-    "http://localhost:5174"
+    "http://localhost:5174",
+    "https://frontend-sooty-five-28.vercel.app"
 ]
 
 # ---------------------------------------------------------------------------
