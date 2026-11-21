@@ -12,7 +12,7 @@ import {
 } from "recharts";
 
 import "./App.css";
-
+const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Predictions", icon: Cpu },
@@ -65,7 +65,7 @@ function PredictionPage() {
     setResult(null);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/predict", {
+      const response = await fetch(`${API_BASE_URL}/predict`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -253,7 +253,7 @@ function RiskAssessmentPage() {
     setResult(null);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/predict", {
+      const response = await fetch(`${API_BASE_URL}/predict`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -408,7 +408,7 @@ function DataAnalyticsPage() {
   useEffect(() => {
     const fetchAnalytics = async () => {
       try {
-        const response = await fetch("http://127.0.0.1:8000/analytics");
+        const response = await fetch(`${API_BASE_URL}/analytics`);
 
         if (!response.ok) {
           throw new Error("Analytics API request failed");
