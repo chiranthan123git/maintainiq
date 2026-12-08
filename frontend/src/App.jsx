@@ -4,7 +4,7 @@ import {
   Activity, LayoutDashboard, Cpu, ShieldAlert, ChartNoAxesCombined,
   Sun, Moon, Menu, Factory,
   Gauge, CircleCheck, AlertTriangle, Zap,
-  Database, BrainCircuit, Wrench, Layers
+  Database, BrainCircuit, Wrench, Layers, SlidersHorizontal
 } from "lucide-react";
 
 import {
@@ -16,12 +16,14 @@ import "./App.css";
 import { validatePredictionForm, readApiErrorMessage } from "./validation.js";
 import ShapExplanationPanel from "./components/ShapExplanationPanel.jsx";
 import FailureModePanel from "./components/FailureModePanel.jsx";
+import ModelEvaluationPage from "./pages/ModelEvaluationPage.jsx";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Predictions", icon: Cpu },
   { name: "Risk Assessment", icon: ShieldAlert },
   { name: "Data Analytics", icon: ChartNoAxesCombined },
+  { name: "Model Evaluation", icon: SlidersHorizontal },
 ];
 
 const dataset = [
@@ -1527,6 +1529,8 @@ function App() {
               <RiskAssessmentPage />
           ) : activePage === "Data Analytics" ? (
             <DataAnalyticsPage />
+          ) : activePage === "Model Evaluation" ? (
+            <ModelEvaluationPage apiBaseUrl={API_BASE_URL} />
           ) : (
             <section className="panel coming-soon">
               <div className="coming-icon"><Cpu size={30} /></div>
