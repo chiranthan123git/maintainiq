@@ -13,6 +13,9 @@ import {
 } from "recharts";
 
 import "./App.css";
+import { validatePredictionForm, readApiErrorMessage } from "./validation.js";
+import ShapExplanationPanel from "./components/ShapExplanationPanel.jsx";
+import FailureModePanel from "./components/FailureModePanel.jsx";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
@@ -36,6 +39,31 @@ const metrics = [
 ];
 
 
+function InputWarningsBanner({ warnings, inputStatus }) {
+  if (!Array.isArray(warnings) || warnings.length === 0) {
+    return null;
+  }
+
+  const heading =
+    inputStatus === "physically_inconsistent"
+      ? "Outside Expected Dataset Relationship (Physically Inconsistent Input):"
+      : "Out-of-Distribution Input Notice:";
+
+  return (
+    <div className="risk-advisory-panel" role="alert">
+      <AlertTriangle size={17} />
+      <div>
+        <strong>{heading}</strong>
+        {warnings.map((warning, idx) => (
+          <div key={`${warning.field}-${warning.code}-${idx}`}>
+            {warning.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function PredictionPage() {
   const [form, setForm] = useState({
     product_type: "M",
@@ -47,6 +75,13 @@ function PredictionPage() {
   });
 
   const [result, setResult] = useState(null);
+  const [predictedPayload, setPredictedPayload] = useState(null);
+  const [explanation, setExplanation] = useState(null);
+  const [explainLoading, setExplainLoading] = useState(false);
+  const [explainError, setExplainError] = useState("");
+  const [failureModes, setFailureModes] = useState(null);
+  const [failureModesLoading, setFailureModesLoading] = useState(false);
+  const [failureModesError, setFailureModesError] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -57,42 +92,153 @@ function PredictionPage() {
       ...previous,
       [name]: value,
     }));
+    // Clear prior prediction, SHAP explanation, and failure-mode results
+    // immediately so stale outputs cannot remain visible for edited inputs.
+    setResult(null);
+    setPredictedPayload(null);
+    setExplanation(null);
+    setExplainError("");
+    setFailureModes(null);
+    setFailureModesError("");
   };
 
   const handlePredict = async (e) => {
     e.preventDefault();
-    setLoading(true);
     setError("");
     setResult(null);
+    setPredictedPayload(null);
+    setExplanation(null);
+    setExplainError("");
+    setFailureModes(null);
+    setFailureModesError("");
 
+    const { payload, error: validationError } = validatePredictionForm(form);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    setLoading(true);
     try {
       const response = await fetch(`${API_BASE_URL}/predict`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          product_type: form.product_type,
-          air_temp: Number(form.air_temp),
-          process_temp: Number(form.process_temp),
-          rotational_speed: Number(form.rotational_speed),
-          torque: Number(form.torque),
-          tool_wear: Number(form.tool_wear),
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
-        throw new Error(`API error: ${response.status}`);
+        const message = await readApiErrorMessage(
+          response,
+          "Prediction request failed"
+        );
+        throw new Error(message);
       }
 
       const data = await response.json();
       setResult(data);
+      setPredictedPayload(payload);
     } catch (err) {
-      setError(
-        "Unable to connect to the prediction server. Make sure FastAPI is running on port 8000."
-      );
+      if (err instanceof TypeError) {
+        setError(
+          "Unable to connect to the prediction server. Make sure FastAPI is running on port 8000."
+        );
+      } else {
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Prediction request failed."
+        );
+      }
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleExplain = async () => {
+    if (!predictedPayload) {
+      return;
+    }
+    setExplainLoading(true);
+    setExplainError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/explain`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(predictedPayload),
+      });
+
+      if (!response.ok) {
+        const message = await readApiErrorMessage(
+          response,
+          "SHAP explanation request failed"
+        );
+        throw new Error(message);
+      }
+
+      const data = await response.json();
+      setExplanation(data);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setExplainError(
+          "Unable to reach the explanation endpoint. Make sure FastAPI is running on port 8000."
+        );
+      } else {
+        setExplainError(
+          err instanceof Error && err.message
+            ? err.message
+            : "SHAP explanation request failed."
+        );
+      }
+    } finally {
+      setExplainLoading(false);
+    }
+  };
+
+  const handleAnalyzeFailureModes = async () => {
+    if (!predictedPayload) {
+      return;
+    }
+    setFailureModesLoading(true);
+    setFailureModesError("");
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/predict-failure-modes`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(predictedPayload),
+      });
+
+      if (!response.ok) {
+        const message = await readApiErrorMessage(
+          response,
+          "Failure-mode analysis request failed"
+        );
+        throw new Error(message);
+      }
+
+      const data = await response.json();
+      setFailureModes(data);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setFailureModesError(
+          "Unable to reach the failure-mode analysis endpoint. Make sure FastAPI is running on port 8000."
+        );
+      } else {
+        setFailureModesError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Failure-mode analysis request failed."
+        );
+      }
+    } finally {
+      setFailureModesLoading(false);
     }
   };
 
@@ -170,9 +316,9 @@ function PredictionPage() {
             <span className="panel-icon"><Activity size={19} /></span>
           </div>
 
-          <div className={`result-status ${result.predicted_class === "Failure" ? "failure" : "normal"}`}>
+          <div className={`result-status ${result.predicted_class === "Failure" || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
             <div className="result-status-icon">
-              {result.predicted_class === "Failure"
+              {result.predicted_class === "Failure" || result.input_status === "physically_inconsistent"
                 ? <AlertTriangle size={23} />
                 : <CircleCheck size={23} />}
             </div>
@@ -181,12 +327,20 @@ function PredictionPage() {
               <h2>
                 {result.predicted_class === "Failure"
                   ? "Potential Machine Failure Detected"
-                  : "Machine Operating Normally"}
+                  : result.input_status === "physically_inconsistent"
+                    ? "Normal Model Output — Outside Expected Dataset Relationship"
+                    : result.input_status === "out_of_distribution"
+                      ? "Machine Operating Normally (Out-of-Distribution Input)"
+                      : "Machine Operating Normally"}
               </h2>
               <span>
                 {result.predicted_class === "Failure"
                   ? "The model has identified a potential failure condition."
-                  : "The model predicts normal machine operation."}
+                  : result.input_status === "physically_inconsistent"
+                    ? "Raw model prediction is Normal, but inputs violate the expected temperature relationship in the AI4I 2020 dataset."
+                    : result.input_status === "out_of_distribution"
+                      ? "The model predicts normal operation, though one or more inputs fall outside observed AI4I 2020 ranges."
+                      : "The model predicts normal machine operation."}
               </span>
             </div>
           </div>
@@ -222,6 +376,57 @@ function PredictionPage() {
             <span>Model: <strong>Random Forest</strong></span>
           </div>
 
+          <InputWarningsBanner
+            warnings={result.warnings}
+            inputStatus={result.input_status}
+          />
+
+          <div className="explain-action-bar">
+            <button
+              type="button"
+              className="explain-button"
+              onClick={handleExplain}
+              disabled={explainLoading || !predictedPayload}
+            >
+              <BrainCircuit size={16} />
+              {explainLoading
+                ? "Computing SHAP Explanation..."
+                : explanation
+                  ? "Refresh SHAP Explanation"
+                  : "Explain Prediction (SHAP)"}
+            </button>
+
+            <button
+              type="button"
+              className="explain-button explain-button--secondary"
+              onClick={handleAnalyzeFailureModes}
+              disabled={failureModesLoading || !predictedPayload}
+            >
+              <Layers size={16} />
+              {failureModesLoading
+                ? "Analyzing Failure Modes..."
+                : failureModes
+                  ? "Refresh Failure Modes"
+                  : "Analyze Failure Modes"}
+            </button>
+          </div>
+
+          {explainError && (
+            <div className="prediction-error">{explainError}</div>
+          )}
+
+          {explanation && (
+            <ShapExplanationPanel explanation={explanation} />
+          )}
+
+          {failureModesError && (
+            <div className="prediction-error">{failureModesError}</div>
+          )}
+
+          {failureModes && (
+            <FailureModePanel data={failureModes} />
+          )}
+
         </div>
       )}
     </section>
@@ -249,31 +454,42 @@ function RiskAssessmentPage() {
 
   const assessRisk = async (e) => {
     e.preventDefault();
-    setLoading(true);
     setError("");
     setResult(null);
 
+    const { payload, error: validationError } = validatePredictionForm(form);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    setLoading(true);
     try {
       const response = await fetch(`${API_BASE_URL}/predict`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          product_type: form.product_type,
-          air_temp: Number(form.air_temp),
-          process_temp: Number(form.process_temp),
-          rotational_speed: Number(form.rotational_speed),
-          torque: Number(form.torque),
-          tool_wear: Number(form.tool_wear),
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
-        throw new Error("Prediction request failed");
+        const message = await readApiErrorMessage(
+          response,
+          "Prediction request failed"
+        );
+        throw new Error(message);
       }
 
       setResult(await response.json());
-    } catch {
-      setError("Could not connect to the prediction server. Check that FastAPI is running.");
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setError("Could not connect to the prediction server. Check that FastAPI is running.");
+      } else {
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Prediction request failed."
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -350,11 +566,21 @@ function RiskAssessmentPage() {
                 <div className="risk-primary-value">
                   {result.failure_probability}%
                 </div>
-                <div className={`risk-status-text ${result.predicted_class === "Failure" ? "failure" : "normal"}`}>
+                <div className={`risk-status-text ${result.predicted_class === "Failure" || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
                   {result.predicted_class === "Failure" ? (
                     <>
                       <AlertTriangle size={17} className="warning-icon" />
                       <span>Potential Failure Detected</span>
+                    </>
+                  ) : result.input_status === "physically_inconsistent" ? (
+                    <>
+                      <AlertTriangle size={17} className="warning-icon" />
+                      <span>Outside Expected Dataset Relationship (Inconsistent Temperatures)</span>
+                    </>
+                  ) : result.input_status === "out_of_distribution" ? (
+                    <>
+                      <AlertTriangle size={17} className="warning-icon" />
+                      <span>Normal Model Output (Out-of-Distribution Input)</span>
                     </>
                   ) : (
                     <>
@@ -390,6 +616,11 @@ function RiskAssessmentPage() {
             <AlertTriangle size={17} />
             <span>This is a model-based estimate, not a guarantee of actual equipment condition.</span>
           </div>
+
+          <InputWarningsBanner
+            warnings={result.warnings}
+            inputStatus={result.input_status}
+          />
         </div>
       )}
     </section>
@@ -488,13 +719,25 @@ function DataAnalyticsPage() {
         const response = await fetch(`${API_BASE_URL}/analytics`);
 
         if (!response.ok) {
-          throw new Error("Analytics API request failed");
+          const message = await readApiErrorMessage(
+            response,
+            "Analytics API request failed"
+          );
+          throw new Error(message);
         }
 
         const result = await response.json();
         setData(result);
       } catch (err) {
-        setError("Unable to load analytics. Check whether FastAPI is running.");
+        if (err instanceof TypeError) {
+          setError("Unable to load analytics. Check whether FastAPI is running.");
+        } else {
+          setError(
+            err instanceof Error && err.message
+              ? err.message
+              : "Unable to load analytics. Check whether FastAPI is running."
+          );
+        }
       } finally {
         setLoading(false);
       }
