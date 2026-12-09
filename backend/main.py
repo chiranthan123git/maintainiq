@@ -14,6 +14,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from contextlib import asynccontextmanager
@@ -26,7 +27,17 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
+from backend.custom_inference import (
+    BASELINE_AI4I_FEATURE_MAP,
+    FAILURE_MODES_UNSUPPORTED_REASON,
+    build_active_context_payload,
+    build_overview_payload,
+    enrich_baseline_predict_response,
+    normalize_baseline_inputs_dict,
+    predict_custom_observation,
+)
 from backend.database import (
     ensure_storage_layout,
     init_database,
@@ -49,18 +60,27 @@ from backend.dataset_service import (
 )
 from backend.failure_modes import FailureModeService
 from backend.registry import (
+    BASELINE_DATASET_ID,
+    BASELINE_MODEL_ID,
     get_app_state,
     get_dataset,
     get_model,
     list_datasets,
     list_models,
+    load_registered_model_artifact,
+    load_registered_shap_background,
     seed_baseline_registry,
+    set_active_model,
 )
 from backend.schemas import (
+    ActivateModelRequest,
+    ActivateModelResponse,
+    ActiveContextResponse,
     AnalyticsResponse,
     DatasetDetailResponse,
     DatasetInspectionResponse,
     DatasetListResponse,
+    DynamicPredictRequest,
     EvaluationResponse,
     ExplainResponse,
     FailureModesEvaluationResponse,
@@ -68,6 +88,7 @@ from backend.schemas import (
     HealthResponse,
     ModelDetailResponse,
     ModelListResponse,
+    OverviewResponse,
     PredictRequest,
     PredictResponse,
     TrainModelRequest,
@@ -116,6 +137,95 @@ def _sanitize_for_json(value: Any) -> Any:
     if isinstance(value, Exception):
         return str(value)
     return value
+
+
+def _activate_model_in_state(
+    app: FastAPI,
+    *,
+    db_path: Path,
+    storage_root: Path,
+    model_id: str,
+    persist: bool,
+) -> dict[str, Any]:
+    """Load, verify, optionally persist, and atomically activate a registered model."""
+    safe_model_id = validate_safe_id(model_id, kind="model_id")
+    model_row = get_model(db_path, safe_model_id)
+    if model_row is None:
+        raise KeyError(f"Model '{safe_model_id}' was not found.")
+    if str(model_row["status"]) != "completed":
+        raise ValueError(
+            f"Model '{safe_model_id}' cannot be activated because its status is '{model_row['status']}'."
+        )
+
+    dataset_id = str(model_row["dataset_id"])
+    dataset_row = get_dataset(db_path, dataset_id)
+    if dataset_row is None:
+        raise KeyError(f"Dataset '{dataset_id}' for model '{safe_model_id}' was not found.")
+
+    is_baseline = bool(model_row.get("is_baseline"))
+    if is_baseline:
+        if not bool(getattr(app.state, "model_loaded", False)) or app.state.pipeline is None:
+            raise RuntimeError(
+                f"Baseline ML model is unavailable: {getattr(app.state, 'model_error', 'not loaded')}"
+            )
+        new_pipeline = None
+        new_explainer = None
+        new_explainer_err = getattr(app.state, "explainer_error", None)
+    else:
+        from backend.explainer import CustomShapExplainerService
+
+        # Load and integrity-check artifacts BEFORE modifying app_state or app.state pointers.
+        new_pipeline = load_registered_model_artifact(db_path, storage_root, safe_model_id)
+        new_explainer = None
+        new_explainer_err = model_row.get("shap_unsupported_reason")
+        if bool(model_row.get("shap_supported")):
+            try:
+                bg_payload = load_registered_shap_background(db_path, storage_root, safe_model_id)
+                new_explainer = CustomShapExplainerService(
+                    new_pipeline,
+                    model_record=model_row,
+                    dataset_record=dataset_row,
+                    background_df=bg_payload["background_df"],
+                )
+                new_explainer_err = None
+            except Exception as exc:
+                logger.exception("Failed to initialize SHAP explainer for custom model %s", safe_model_id)
+                new_explainer = None
+                new_explainer_err = sanitize_error_message(
+                    f"Custom SHAP explainer failed to load: {exc}",
+                    storage_root=storage_root,
+                    project_root=PROJECT_ROOT,
+                )
+
+    state_row = (
+        set_active_model(db_path, safe_model_id)
+        if persist
+        else get_app_state(db_path)
+    )
+
+    app.state.active_model_id = safe_model_id
+    app.state.active_dataset_id = dataset_id
+    app.state.active_model_record = model_row
+    app.state.active_dataset_record = dataset_row
+    app.state.active_pipeline = new_pipeline
+    app.state.active_explainer = new_explainer
+    app.state.active_explainer_error = new_explainer_err
+    app.state.active_model_error = None
+    app.state.active_updated_at = state_row.get("updated_at") if state_row else None
+
+    return build_active_context_payload(
+        dataset_record=dataset_row,
+        model_record=model_row,
+        updated_at=app.state.active_updated_at,
+        active_model_error=None,
+        shap_loaded=(
+            bool(getattr(app.state, "explainer_loaded", False))
+            if is_baseline
+            else (new_explainer is not None)
+        ),
+        shap_runtime_error=new_explainer_err,
+        failure_modes_loaded=bool(getattr(app.state, "failure_modes_loaded", False)),
+    )
 
 
 def _initialize_app_state(
@@ -236,12 +346,64 @@ def _initialize_app_state(
         app.state.storage_ready = True
         app.state.database_ok = True
         app.state.storage_error = None
-        app.state.active_dataset_id = (
-            app_state_row["active_dataset_id"] if app_state_row is not None else None
+
+        target_model_id = (
+            str(app_state_row["active_model_id"])
+            if app_state_row is not None and app_state_row.get("active_model_id")
+            else BASELINE_MODEL_ID
         )
-        app.state.active_model_id = (
-            app_state_row["active_model_id"] if app_state_row is not None else None
-        )
+        try:
+            _activate_model_in_state(
+                app,
+                db_path=db_path,
+                storage_root=resolved_storage_root,
+                model_id=target_model_id,
+                persist=False,
+            )
+        except Exception as active_exc:
+            logger.exception("Failed to hydrate persisted active model %s; attempting AI4I fallback", target_model_id)
+            safe_active_err = sanitize_error_message(
+                active_exc,
+                storage_root=resolved_storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            if target_model_id != BASELINE_MODEL_ID and app.state.model_loaded:
+                try:
+                    _activate_model_in_state(
+                        app,
+                        db_path=db_path,
+                        storage_root=resolved_storage_root,
+                        model_id=BASELINE_MODEL_ID,
+                        persist=True,
+                    )
+                    app.state.active_model_error = (
+                        f"Previously active model '{target_model_id}' could not be loaded ({safe_active_err}); "
+                        "restored the preserved AI4I 2020 baseline fallback."
+                    )
+                except Exception:
+                    app.state.active_dataset_id = BASELINE_DATASET_ID if app.state.model_loaded else None
+                    app.state.active_model_id = BASELINE_MODEL_ID if app.state.model_loaded else None
+                    app.state.active_model_record = None
+                    app.state.active_dataset_record = None
+                    app.state.active_pipeline = None
+                    app.state.active_explainer = None
+                    app.state.active_explainer_error = None
+                    app.state.active_model_error = safe_active_err
+                    app.state.active_updated_at = None
+            else:
+                app.state.active_dataset_id = (
+                    app_state_row["active_dataset_id"] if app_state_row is not None else None
+                )
+                app.state.active_model_id = (
+                    app_state_row["active_model_id"] if app_state_row is not None else None
+                )
+                app.state.active_model_record = None
+                app.state.active_dataset_record = None
+                app.state.active_pipeline = None
+                app.state.active_explainer = None
+                app.state.active_explainer_error = None
+                app.state.active_model_error = safe_active_err
+                app.state.active_updated_at = None
     except Exception as exc:
         logger.exception("Failed to initialize Stage 2A persistent storage or SQLite registry")
         app.state.storage_root = resolved_storage_root
@@ -255,6 +417,13 @@ def _initialize_app_state(
         )
         app.state.active_dataset_id = None
         app.state.active_model_id = None
+        app.state.active_model_record = None
+        app.state.active_dataset_record = None
+        app.state.active_pipeline = None
+        app.state.active_explainer = None
+        app.state.active_explainer_error = None
+        app.state.active_model_error = None
+        app.state.active_updated_at = None
 
     app.state.initialized = True
 
@@ -373,53 +542,286 @@ def create_app(
             content=payload.model_dump(),
         )
 
-    @application.post("/predict", response_model=PredictResponse)
-    async def predict(request: PredictRequest) -> PredictResponse:
-        """Predict machine failure probability and inspect dataset-range compliance."""
-        _ensure_initialized()
-        if not application.state.model_loaded or application.state.pipeline is None:
+    def _active_model_is_baseline() -> bool:
+        record = getattr(application.state, "active_model_record", None)
+        if record is None:
+            return True
+        return bool(record.get("is_baseline"))
+
+    def _build_current_active_context() -> dict[str, Any]:
+        storage_root, db_path = _require_storage()
+        model_record = getattr(application.state, "active_model_record", None)
+        dataset_record = getattr(application.state, "active_dataset_record", None)
+        if model_record is None or dataset_record is None:
             raise HTTPException(
                 status_code=503,
-                detail=f"ML model is not loaded: {application.state.model_error}",
+                detail=(
+                    getattr(application.state, "active_model_error", None)
+                    or getattr(application.state, "model_error", None)
+                    or "No active ML model is loaded."
+                ),
+            )
+        is_baseline = bool(model_record.get("is_baseline"))
+        shap_loaded = (
+            bool(getattr(application.state, "explainer_loaded", False))
+            if is_baseline
+            else (getattr(application.state, "active_explainer", None) is not None)
+        )
+        shap_err = (
+            getattr(application.state, "explainer_error", None)
+            if is_baseline
+            else getattr(application.state, "active_explainer_error", None)
+        )
+        return build_active_context_payload(
+            dataset_record=dataset_record,
+            model_record=model_record,
+            updated_at=getattr(application.state, "active_updated_at", None),
+            active_model_error=getattr(application.state, "active_model_error", None),
+            shap_loaded=shap_loaded,
+            shap_runtime_error=shap_err,
+            failure_modes_loaded=bool(getattr(application.state, "failure_modes_loaded", False)),
+        )
+
+    async def _read_json_dict(raw_request: Request) -> dict[str, Any]:
+        try:
+            body = await raw_request.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"msg": "Request body must be valid JSON.", "type": "json_invalid"}],
+            ) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=422,
+                detail=[{"msg": "Request body must be a JSON object.", "type": "dict_type"}],
+            )
+        return body
+
+    @application.get("/active-model", response_model=ActiveContextResponse)
+    async def active_model_context() -> dict[str, Any]:
+        """Return active dataset/model metadata, feature_schema, and capability flags."""
+        _ensure_initialized()
+        return _build_current_active_context()
+
+    @application.get("/overview", response_model=OverviewResponse)
+    async def active_overview() -> dict[str, Any]:
+        """Return Overview KPIs, class distribution, held-out metrics, and confusion matrix."""
+        _ensure_initialized()
+        _require_storage()
+        model_record = getattr(application.state, "active_model_record", None)
+        dataset_record = getattr(application.state, "active_dataset_record", None)
+        if model_record is None or dataset_record is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    getattr(application.state, "active_model_error", None)
+                    or getattr(application.state, "model_error", None)
+                    or "No active ML model is loaded."
+                ),
+            )
+        is_baseline = bool(model_record.get("is_baseline"))
+        shap_loaded = (
+            bool(getattr(application.state, "explainer_loaded", False))
+            if is_baseline
+            else (getattr(application.state, "active_explainer", None) is not None)
+        )
+        shap_err = (
+            getattr(application.state, "explainer_error", None)
+            if is_baseline
+            else getattr(application.state, "active_explainer_error", None)
+        )
+        return build_overview_payload(
+            dataset_record=dataset_record,
+            model_record=model_record,
+            shap_loaded=shap_loaded,
+            shap_runtime_error=shap_err,
+            failure_modes_loaded=bool(getattr(application.state, "failure_modes_loaded", False)),
+        )
+
+    @application.post("/predict", response_model=PredictResponse)
+    async def predict(raw_request: Request) -> PredictResponse | JSONResponse:
+        """Predict failure/positive probability using the currently active baseline or custom model."""
+        _ensure_initialized()
+        body = await _read_json_dict(raw_request)
+
+        if _active_model_is_baseline():
+            if not application.state.model_loaded or application.state.pipeline is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"ML model is not loaded: {application.state.model_error}",
+                )
+
+            try:
+                if "inputs" in body:
+                    dyn_req = DynamicPredictRequest.model_validate(body)
+                    mapped = normalize_baseline_inputs_dict(dyn_req.inputs)
+                    mapped["threshold"] = dyn_req.threshold
+                    parsed = PredictRequest.model_validate(mapped)
+                else:
+                    parsed = PredictRequest.model_validate(body)
+            except ValidationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": _sanitize_for_json(exc.errors())},
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            try:
+                base_resp = predict_observation(application.state.pipeline, parsed)
+                baseline_inputs = {
+                    col: getattr(parsed, attr) for col, attr in BASELINE_AI4I_FEATURE_MAP
+                }
+                return enrich_baseline_predict_response(base_resp, baseline_inputs)
+            except Exception as exc:
+                logger.exception("Unexpected model inference failure")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Internal model inference error.",
+                ) from exc
+
+        # Active model is custom
+        if "inputs" not in body:
+            model_rec = application.state.active_model_record
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Active model '{model_rec['name']}' ({model_rec['version']}) uses a custom "
+                    "dataset schema, not the AI4I baseline. Submit feature values inside 'inputs'."
+                ),
             )
 
         try:
-            return predict_observation(application.state.pipeline, request)
+            dyn_req = DynamicPredictRequest.model_validate(body)
+        except ValidationError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": _sanitize_for_json(exc.errors())},
+            )
+
+        active_pipeline = getattr(application.state, "active_pipeline", None)
+        model_rec = getattr(application.state, "active_model_record", None)
+        dataset_rec = getattr(application.state, "active_dataset_record", None)
+        if active_pipeline is None or model_rec is None or dataset_rec is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Active custom ML pipeline is not loaded.",
+            )
+
+        try:
+            return predict_custom_observation(
+                active_pipeline,
+                model_record=model_rec,
+                dataset_record=dataset_rec,
+                raw_inputs=dyn_req.inputs,
+                threshold=dyn_req.threshold,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
-            logger.exception("Unexpected model inference failure")
+            logger.exception("Unexpected custom model inference failure")
             raise HTTPException(
                 status_code=500,
                 detail="Internal model inference error.",
             ) from exc
 
     @application.post("/explain", response_model=ExplainResponse)
-    async def explain(request: PredictRequest) -> ExplainResponse:
-        """Compute SHAP feature contributions for Failure (class 1) probability."""
+    async def explain(raw_request: Request) -> ExplainResponse | JSONResponse:
+        """Compute SHAP feature contributions for the currently active baseline or custom model."""
         _ensure_initialized()
-        if not application.state.model_loaded or application.state.pipeline is None:
-            raise HTTPException(
-                status_code=503,
-                detail=f"ML model is not loaded: {application.state.model_error}",
+        body = await _read_json_dict(raw_request)
+
+        if _active_model_is_baseline():
+            if not application.state.model_loaded or application.state.pipeline is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"ML model is not loaded: {application.state.model_error}",
+                )
+            if not application.state.explainer_loaded or application.state.explainer is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"SHAP explainer is unavailable: {application.state.explainer_error}",
+                )
+
+            try:
+                if "inputs" in body:
+                    dyn_req = DynamicPredictRequest.model_validate(body)
+                    mapped = normalize_baseline_inputs_dict(dyn_req.inputs)
+                    mapped["threshold"] = dyn_req.threshold
+                    parsed = PredictRequest.model_validate(mapped)
+                else:
+                    parsed = PredictRequest.model_validate(body)
+            except ValidationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": _sanitize_for_json(exc.errors())},
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            try:
+                return application.state.explainer.explain(parsed)
+            except Exception as exc:
+                logger.exception("SHAP explanation computation failed")
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"SHAP explanation computation failed: {exc}",
+                ) from exc
+
+        # Active model is custom
+        model_rec = getattr(application.state, "active_model_record", None)
+        active_explainer = getattr(application.state, "active_explainer", None)
+        if model_rec is None:
+            raise HTTPException(status_code=503, detail="Active custom model metadata unavailable.")
+        if not bool(model_rec.get("shap_supported")) or active_explainer is None:
+            reason = (
+                getattr(application.state, "active_explainer_error", None)
+                or model_rec.get("shap_unsupported_reason")
+                or "SHAP explanations are unsupported for the active custom model."
             )
-        if not application.state.explainer_loaded or application.state.explainer is None:
+            raise HTTPException(status_code=409, detail=reason)
+
+        if "inputs" not in body:
             raise HTTPException(
-                status_code=503,
-                detail=f"SHAP explainer is unavailable: {application.state.explainer_error}",
+                status_code=409,
+                detail=(
+                    f"Active model '{model_rec['name']}' ({model_rec['version']}) uses a custom "
+                    "dataset schema. Submit feature values inside 'inputs'."
+                ),
             )
 
         try:
-            return application.state.explainer.explain(request)
+            dyn_req = DynamicPredictRequest.model_validate(body)
+        except ValidationError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": _sanitize_for_json(exc.errors())},
+            )
+
+        try:
+            return active_explainer.explain(
+                raw_inputs=dyn_req.inputs,
+                threshold=dyn_req.threshold,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
-            logger.exception("SHAP explanation computation failed")
-            raise HTTPException(
-                status_code=500,
-                detail=f"SHAP explanation computation failed: {exc}",
-            ) from exc
+            storage_root = getattr(application.state, "storage_root", None)
+            safe_detail = sanitize_error_message(
+                f"SHAP explanation computation failed: {exc}",
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            logger.exception("Custom SHAP explanation computation failed")
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
 
     @application.post("/predict-failure-modes", response_model=FailureModesResponse)
     async def predict_failure_modes(request: PredictRequest) -> FailureModesResponse:
-        """Predict independent probabilities for TWF, HDF, PWF, OSF, and RNF."""
+        """Predict independent probabilities for TWF, HDF, PWF, OSF, and RNF (AI4I baseline only)."""
         _ensure_initialized()
+        if not _active_model_is_baseline():
+            raise HTTPException(status_code=409, detail=FAILURE_MODES_UNSUPPORTED_REASON)
+
         if (
             not application.state.failure_modes_loaded
             or application.state.failure_modes is None
@@ -800,6 +1202,54 @@ def create_app(
             raise
         except Exception as exc:
             logger.exception("Failed to retrieve model %s", safe_model_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.post("/custom-lab/activate", response_model=ActivateModelResponse)
+    async def custom_lab_activate_model(request: ActivateModelRequest) -> dict[str, Any]:
+        """Atomically activate a completed custom model or restore the preserved AI4I baseline."""
+        storage_root, db_path = _require_storage()
+        safe_model_id = _validate_id_or_400(request.model_id, "model_id")
+        try:
+            active_context = _activate_model_in_state(
+                application,
+                db_path=db_path,
+                storage_root=storage_root,
+                model_id=safe_model_id,
+                persist=True,
+            )
+            return {
+                "activated": True,
+                "message": (
+                    f"Activated model '{active_context['model_name']}' ({active_context['model_version']}) "
+                    f"for dataset '{active_context['dataset_name']}' (v{active_context['dataset_version']})."
+                ),
+                "active_context": active_context,
+            }
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=404, detail=safe_detail) from exc
+        except ValueError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=409, detail=safe_detail) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error activating model %s", safe_model_id)
             safe_detail = sanitize_error_message(
                 exc,
                 storage_root=storage_root,

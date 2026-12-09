@@ -51,13 +51,15 @@ class Phase3FailureModeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.app = create_app()
+        cls._storage_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.app = create_app(storage_dir=Path(cls._storage_tmp.name))
         cls._ctx = TestClient(cls.app)
         cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
+        cls._storage_tmp.cleanup()
 
     def test_all_five_artifacts_load_and_health_reports_ready(self) -> None:
         resp = self.client.get("/health")
@@ -171,7 +173,10 @@ class Phase3FailureModeTests(unittest.TestCase):
             )
             (tmp_path / "fm" / "rnf_pipeline.joblib").unlink()
 
-            degraded_app = create_app(failure_modes_dir=tmp_path / "fm")
+            degraded_app = create_app(
+                failure_modes_dir=tmp_path / "fm",
+                storage_dir=tmp_path / "storage",
+            )
             with TestClient(degraded_app) as client:
                 health = client.get("/health")
                 self.assertEqual(health.status_code, 200)

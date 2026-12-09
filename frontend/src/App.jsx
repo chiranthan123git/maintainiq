@@ -1,10 +1,10 @@
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
   Activity, LayoutDashboard, Cpu, ChartNoAxesCombined,
   Sun, Moon, Menu, Factory,
   Gauge, CircleCheck, AlertTriangle,
-  Database, BrainCircuit, Wrench, Layers
+  Database, BrainCircuit, Wrench, Layers, FlaskConical, Info, Power
 } from "lucide-react";
 
 import {
@@ -13,29 +13,34 @@ import {
 } from "recharts";
 
 import "./App.css";
-import { validatePredictionForm, readApiErrorMessage } from "./validation.js";
+import {
+  validatePredictionForm,
+  buildInitialDynamicForm,
+  validateDynamicPredictionForm,
+  formatCleanNumber,
+  formatNumericHint,
+  formatMetricPercentage,
+  readApiErrorMessage,
+} from "./validation.js";
 import ShapExplanationPanel from "./components/ShapExplanationPanel.jsx";
 import FailureModePanel from "./components/FailureModePanel.jsx";
+import CustomLabPage from "./pages/CustomLabPage.jsx";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Predictions", icon: Cpu },
+  { name: "Custom Dataset Lab", icon: FlaskConical },
   { name: "Data Analytics", icon: ChartNoAxesCombined },
 ];
 
-const dataset = [
-  { name: "Normal", value: 9661, color: "#10b981" },
-  { name: "Failure", value: 339, color: "#f59e0b" },
-];
-
-const metrics = [
-  { name: "Accuracy", value: "97.35%" },
-  { name: "Precision", value: "58.24%" },
-  { name: "Recall", value: "77.94%" },
-  { name: "F1 Score", value: "66.67%" },
-  { name: "ROC-AUC", value: "96.69%" },
-  { name: "PR-AUC", value: "75.43%" },
-];
+const DEFAULT_AI4I_FORM = {
+  product_type: "M",
+  air_temp: 298.1,
+  process_temp: 308.6,
+  rotational_speed: 1500,
+  torque: 40,
+  tool_wear: 100,
+};
 
 
 function DonutTooltip({ active, payload, totalRecords }) {
@@ -88,16 +93,14 @@ function InputWarningsBanner({ warnings, inputStatus }) {
   );
 }
 
-function PredictionPage() {
-  const [form, setForm] = useState({
-    product_type: "M",
-    air_temp: 298.1,
-    process_temp: 308.6,
-    rotational_speed: 1500,
-    torque: 40,
-    tool_wear: 100,
-  });
+function PredictionPage({ activeContext }) {
+  const isBaseline = !activeContext || activeContext.is_baseline;
 
+  const [form, setForm] = useState(() =>
+    !activeContext || activeContext.is_baseline
+      ? { ...DEFAULT_AI4I_FORM }
+      : buildInitialDynamicForm(activeContext.feature_schema)
+  );
   const [result, setResult] = useState(null);
   const [predictedPayload, setPredictedPayload] = useState(null);
   const [explanation, setExplanation] = useState(null);
@@ -136,9 +139,12 @@ function PredictionPage() {
     setFailureModes(null);
     setFailureModesError("");
 
-    const { payload, error: validationError } = validatePredictionForm(form);
-    if (validationError) {
-      setError(validationError);
+    const validation = isBaseline
+      ? validatePredictionForm(form)
+      : validateDynamicPredictionForm(form, activeContext?.feature_schema);
+
+    if (validation.error) {
+      setError(validation.error);
       return;
     }
 
@@ -149,7 +155,7 @@ function PredictionPage() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(validation.payload),
       });
 
       if (!response.ok) {
@@ -162,7 +168,7 @@ function PredictionPage() {
 
       const data = await response.json();
       setResult(data);
-      setPredictedPayload(payload);
+      setPredictedPayload(validation.payload);
     } catch (err) {
       if (err instanceof TypeError) {
         setError(
@@ -181,7 +187,7 @@ function PredictionPage() {
   };
 
   const handleExplain = async () => {
-    if (!predictedPayload) {
+    if (!predictedPayload || !activeContext?.shap_supported) {
       return;
     }
     setExplainLoading(true);
@@ -224,7 +230,7 @@ function PredictionPage() {
   };
 
   const handleAnalyzeFailureModes = async () => {
-    if (!predictedPayload) {
+    if (!predictedPayload || !activeContext?.failure_modes_supported) {
       return;
     }
     setFailureModesLoading(true);
@@ -266,62 +272,110 @@ function PredictionPage() {
     }
   };
 
+  const posLabelDisplay = result?.positive_label || activeContext?.positive_label || "Failure";
+  const negLabelDisplay = result?.negative_label || activeContext?.negative_label || "Normal";
+  const isPositivePrediction = result?.predicted_class === "Failure";
+  const shapAllowed = Boolean(activeContext?.shap_supported);
+  const failureModesAllowed = Boolean(activeContext?.failure_modes_supported);
+
   return (
     <section className="panel prediction-panel">
       <div className="panel-heading">
         <div>
-          <h3>Machine Failure Prediction</h3>
-          <p>Enter machine operating parameters to assess equipment health</p>
+          <h3>{isBaseline ? "Machine Failure Prediction" : "Custom Model Prediction"}</h3>
+          <p>
+            {activeContext
+              ? `Active model: ${activeContext.model_name} (${activeContext.model_version}) on ${activeContext.dataset_name} (v${activeContext.dataset_version}) · Target: ${activeContext.target_column}`
+              : "Enter machine operating parameters to assess equipment health"}
+          </p>
         </div>
         <span className="panel-icon"><Cpu size={20} /></span>
       </div>
 
       <form onSubmit={handlePredict}>
-        <div className="prediction-form-grid">
+        {isBaseline ? (
+          <div className="prediction-form-grid">
+            <label className="prediction-field">
+              Product Type
+              <select name="product_type" value={form.product_type ?? "M"} onChange={handleChange}>
+                <option value="L">Low (L)</option>
+                <option value="M">Medium (M)</option>
+                <option value="H">High (H)</option>
+              </select>
+            </label>
 
-          <label className="prediction-field">
-            Product Type
-            <select name="product_type" value={form.product_type} onChange={handleChange}>
-              <option value="L">Low (L)</option>
-              <option value="M">Medium (M)</option>
-              <option value="H">High (H)</option>
-            </select>
-          </label>
+            <label className="prediction-field">
+              Air Temperature (K)
+              <input type="number" step="0.1" name="air_temp"
+                value={form.air_temp ?? ""} onChange={handleChange} required />
+            </label>
 
-          <label className="prediction-field">
-            Air Temperature (K)
-            <input type="number" step="0.1" name="air_temp"
-              value={form.air_temp} onChange={handleChange} required />
-          </label>
+            <label className="prediction-field">
+              Process Temperature (K)
+              <input type="number" step="0.1" name="process_temp"
+                value={form.process_temp ?? ""} onChange={handleChange} required />
+            </label>
 
-          <label className="prediction-field">
-            Process Temperature (K)
-            <input type="number" step="0.1" name="process_temp"
-              value={form.process_temp} onChange={handleChange} required />
-          </label>
+            <label className="prediction-field">
+              Rotational Speed (RPM)
+              <input type="number" name="rotational_speed"
+                value={form.rotational_speed ?? ""} onChange={handleChange} required />
+            </label>
 
-          <label className="prediction-field">
-            Rotational Speed (RPM)
-            <input type="number" name="rotational_speed"
-              value={form.rotational_speed} onChange={handleChange} required />
-          </label>
+            <label className="prediction-field">
+              Torque (Nm)
+              <input type="number" step="0.1" name="torque"
+                value={form.torque ?? ""} onChange={handleChange} required />
+            </label>
 
-          <label className="prediction-field">
-            Torque (Nm)
-            <input type="number" step="0.1" name="torque"
-              value={form.torque} onChange={handleChange} required />
-          </label>
+            <label className="prediction-field">
+              Tool Wear (minutes)
+              <input type="number" name="tool_wear"
+                value={form.tool_wear ?? ""} onChange={handleChange} required />
+            </label>
+          </div>
+        ) : (
+          <div className="prediction-form-grid">
+            {(activeContext?.feature_schema || []).map((entry) => {
+              const name = entry.name;
+              if (entry.kind === "categorical") {
+                const categories = Array.isArray(entry.categories) ? entry.categories : [];
+                return (
+                  <label className="prediction-field" key={name}>
+                    {name}
+                    <select name={name} value={form[name] ?? ""} onChange={handleChange}>
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                    <small className="field-hint">
+                      Observed categories: {categories.join(", ")}
+                    </small>
+                  </label>
+                );
+              }
 
-          <label className="prediction-field">
-            Tool Wear (minutes)
-            <input type="number" name="tool_wear"
-              value={form.tool_wear} onChange={handleChange} required />
-          </label>
+              const hint = formatNumericHint(entry);
+              return (
+                <label className="prediction-field" key={name}>
+                  {name}
+                  <input
+                    type="number"
+                    step="any"
+                    name={name}
+                    value={form[name] ?? ""}
+                    onChange={handleChange}
+                    required
+                  />
+                  {hint && <small className="field-hint">{hint}</small>}
+                </label>
+              );
+            })}
+          </div>
+        )}
 
-        </div>
-
-        <button className="prediction-button" type="submit" disabled={loading}>
-          {loading ? "Analyzing Machine..." : "Run Prediction"}
+        <button className="prediction-button" type="submit" disabled={loading || !activeContext}>
+          {loading ? "Running Inference..." : "Run Prediction"}
         </button>
       </form>
 
@@ -335,36 +389,54 @@ function PredictionPage() {
           <div className="result-heading">
             <div>
               <h3>Prediction Result</h3>
-              <p>Random Forest model analysis</p>
+              <p>
+                {activeContext
+                  ? `${activeContext.model_name} (${activeContext.model_version}) · ${activeContext.algorithm}`
+                  : "Random Forest model analysis"}
+              </p>
             </div>
             <span className="panel-icon"><Activity size={19} /></span>
           </div>
 
-          <div className={`result-status ${result.predicted_class === "Failure" || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
+          <div className={`result-status ${isPositivePrediction || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
             <div className="result-status-icon">
-              {result.predicted_class === "Failure" || result.input_status === "physically_inconsistent"
+              {isPositivePrediction || result.input_status === "physically_inconsistent"
                 ? <AlertTriangle size={23} />
                 : <CircleCheck size={23} />}
             </div>
 
             <div>
               <h2>
-                {result.predicted_class === "Failure"
-                  ? "Potential Machine Failure Detected"
-                  : result.input_status === "physically_inconsistent"
-                    ? "Normal Model Output — Outside Expected Dataset Relationship"
-                    : result.input_status === "out_of_distribution"
-                      ? "Machine Operating Normally (Out-of-Distribution Input)"
-                      : "Machine Operating Normally"}
+                {isBaseline
+                  ? (
+                    isPositivePrediction
+                      ? "Potential Machine Failure Detected"
+                      : result.input_status === "physically_inconsistent"
+                        ? "Normal Model Output — Outside Expected Dataset Relationship"
+                        : result.input_status === "out_of_distribution"
+                          ? "Machine Operating Normally (Out-of-Distribution Input)"
+                          : "Machine Operating Normally"
+                  )
+                  : (
+                    `Predicted ${result.target_column || "Target"}: ${result.predicted_label || posLabelDisplay}${
+                      result.input_status === "out_of_distribution" ? " (Out-of-Distribution Input)" : ""
+                    }`
+                  )}
               </h2>
               <span>
-                {result.predicted_class === "Failure"
-                  ? "The model has identified a potential failure condition."
-                  : result.input_status === "physically_inconsistent"
-                    ? "Raw model prediction is Normal, but inputs violate the expected temperature relationship in the AI4I 2020 dataset."
-                    : result.input_status === "out_of_distribution"
-                      ? "The model predicts normal operation, though one or more inputs fall outside observed AI4I 2020 ranges."
-                      : "The model predicts normal machine operation."}
+                {isBaseline
+                  ? (
+                    isPositivePrediction
+                      ? "The model has identified a potential failure condition."
+                      : result.input_status === "physically_inconsistent"
+                        ? "Raw model prediction is Normal, but inputs violate the expected temperature relationship in the AI4I 2020 dataset."
+                        : result.input_status === "out_of_distribution"
+                          ? "The model predicts normal operation, though one or more inputs fall outside observed AI4I 2020 ranges."
+                          : "The model predicts normal machine operation."
+                  )
+                  : (
+                    `Model estimate against threshold ${(result.threshold_used * 100).toFixed(0)}% using ${result.model_name || activeContext?.model_name} (${result.model_version || activeContext?.model_version}).`
+                  )}
               </span>
             </div>
           </div>
@@ -373,7 +445,7 @@ function PredictionPage() {
 
             <div className="probability-item">
               <div className="probability-label">
-                <span>Normal Probability</span>
+                <span>{isBaseline ? "Normal Probability" : `${negLabelDisplay} Probability`}</span>
                 <strong>{result.normal_probability}%</strong>
               </div>
               <div className="probability-track">
@@ -384,7 +456,7 @@ function PredictionPage() {
 
             <div className="probability-item">
               <div className="probability-label">
-                <span>Failure Probability</span>
+                <span>{isBaseline ? "Failure Probability" : `${posLabelDisplay} Probability`}</span>
                 <strong>{result.failure_probability}%</strong>
               </div>
               <div className="probability-track">
@@ -396,8 +468,17 @@ function PredictionPage() {
           </div>
 
           <div className="result-footer">
-            <span>Product Type: <strong>{result.product_type}</strong></span>
-            <span>Model: <strong>Random Forest</strong></span>
+            {isBaseline ? (
+              <span>Product Type: <strong>{result.product_type}</strong></span>
+            ) : (
+              <span>Dataset: <strong>{result.dataset_name} (v{result.dataset_version})</strong></span>
+            )}
+            <span>
+              Model:{" "}
+              <strong>
+                {activeContext ? `${activeContext.model_name} (${activeContext.model_version})` : "Random Forest"}
+              </strong>
+            </span>
           </div>
 
           <InputWarningsBanner
@@ -410,7 +491,8 @@ function PredictionPage() {
               type="button"
               className="explain-button"
               onClick={handleExplain}
-              disabled={explainLoading || !predictedPayload}
+              disabled={explainLoading || !predictedPayload || !shapAllowed}
+              title={!shapAllowed ? (activeContext?.shap_unsupported_reason || "SHAP unavailable for this model") : undefined}
             >
               <BrainCircuit size={16} />
               {explainLoading
@@ -424,7 +506,8 @@ function PredictionPage() {
               type="button"
               className="explain-button explain-button--secondary"
               onClick={handleAnalyzeFailureModes}
-              disabled={failureModesLoading || !predictedPayload}
+              disabled={failureModesLoading || !predictedPayload || !failureModesAllowed}
+              title={!failureModesAllowed ? (activeContext?.failure_modes_unsupported_reason || "Restricted to AI4I baseline") : undefined}
             >
               <Layers size={16} />
               {failureModesLoading
@@ -434,6 +517,24 @@ function PredictionPage() {
                   : "Analyze Failure Modes"}
             </button>
           </div>
+
+          {!shapAllowed && activeContext?.shap_unsupported_reason && (
+            <div className="capability-disabled-note" role="note">
+              <Info size={15} />
+              <span>
+                <strong>SHAP Disabled:</strong> {activeContext.shap_unsupported_reason}
+              </span>
+            </div>
+          )}
+
+          {!failureModesAllowed && activeContext?.failure_modes_unsupported_reason && (
+            <div className="capability-disabled-note" role="note">
+              <Info size={15} />
+              <span>
+                <strong>Failure-Mode Analysis Unavailable:</strong> {activeContext.failure_modes_unsupported_reason}
+              </span>
+            </div>
+          )}
 
           {explainError && (
             <div className="prediction-error">{explainError}</div>
@@ -537,50 +638,78 @@ const tooltipStyle = {
   padding: "8px 12px",
 };
 
-function DataAnalyticsPage() {
+function DataAnalyticsPage({ activeContext }) {
   const [data, setData] = useState(null);
+  const [customProfile, setCustomProfile] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [activeParam, setActiveParam] = useState("Air Temperature");
 
   useEffect(() => {
-    const fetchAnalytics = async () => {
+    if (!activeContext) {
+      return;
+    }
+
+    let cancelled = false;
+    const load = async () => {
       try {
-        const response = await fetch(`${API_BASE_URL}/analytics`);
-
-        if (!response.ok) {
-          const message = await readApiErrorMessage(
-            response,
-            "Analytics API request failed"
-          );
-          throw new Error(message);
-        }
-
-        const result = await response.json();
-        setData(result);
-      } catch (err) {
-        if (err instanceof TypeError) {
-          setError("Unable to load analytics. Check whether FastAPI is running.");
+        if (activeContext.is_baseline) {
+          const response = await fetch(`${API_BASE_URL}/analytics`);
+          if (!response.ok) {
+            throw new Error(
+              await readApiErrorMessage(response, "Analytics API request failed")
+            );
+          }
+          const result = await response.json();
+          if (!cancelled) {
+            setCustomProfile(null);
+            setData(result);
+            setError("");
+          }
         } else {
-          setError(
-            err instanceof Error && err.message
-              ? err.message
-              : "Unable to load analytics. Check whether FastAPI is running."
+          const response = await fetch(
+            `${API_BASE_URL}/custom-lab/datasets/${encodeURIComponent(activeContext.dataset_id)}`
           );
+          if (!response.ok) {
+            throw new Error(
+              await readApiErrorMessage(response, "Failed to load active custom dataset profile")
+            );
+          }
+          const result = await response.json();
+          if (!cancelled) {
+            setData(null);
+            setCustomProfile(result);
+            setError("");
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (err instanceof TypeError) {
+            setError("Unable to load analytics. Check whether FastAPI is running.");
+          } else {
+            setError(
+              err instanceof Error && err.message
+                ? err.message
+                : "Unable to load analytics. Check whether FastAPI is running."
+            );
+          }
         }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
-    fetchAnalytics();
-  }, []);
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeContext]);
 
-  if (loading) {
+  if (loading || !activeContext) {
     return (
       <section className="panel analytics-loading-panel">
         <Activity size={22} className="spin-indicator" style={{ color: "var(--blue)" }} />
-        <p>Loading dataset analytics...</p>
+        <p>Loading active dataset analytics...</p>
       </section>
     );
   }
@@ -591,6 +720,100 @@ function DataAnalyticsPage() {
         <AlertTriangle size={20} />
         <span>{error}</span>
       </section>
+    );
+  }
+
+  if (!activeContext.is_baseline && customProfile) {
+    const columns = customProfile.inspection?.columns || [];
+    return (
+      <div className="analytics-page">
+        <div className="capability-disabled-note" role="note">
+          <Info size={16} />
+          <span>
+            <strong>Active Custom Dataset Profile ({customProfile.name} · v{customProfile.version}):</strong>{" "}
+            Showing verified inspection statistics for this dataset only (AI4I 2020 charts and failure-mode breakdowns do not apply and are hidden). Full on-demand custom analytics generation and charts will arrive in Stage 5.
+          </span>
+        </div>
+
+        <section className="kpi-grid">
+          <div className="kpi-card kpi-card--cyan">
+            <div className="kpi-top">
+              <span>TOTAL RECORDS</span>
+              <Database size={18} />
+            </div>
+            <h2>{customProfile.row_count.toLocaleString("en-IN")}</h2>
+            <div className="kpi-bottom">{customProfile.original_filename}</div>
+          </div>
+
+          <div className="kpi-card kpi-card--green">
+            <div className="kpi-top">
+              <span>COLUMNS</span>
+              <Layers size={18} />
+            </div>
+            <h2>{customProfile.column_count}</h2>
+            <div className="kpi-bottom">Target: {activeContext.target_column}</div>
+          </div>
+
+          <div className="kpi-card kpi-card--amber">
+            <div className="kpi-top">
+              <span>DUPLICATE ROWS</span>
+              <AlertTriangle size={18} className="warning-icon" />
+            </div>
+            <h2>{customProfile.duplicate_count.toLocaleString("en-IN")}</h2>
+            <div className="kpi-bottom">Detected across CSV rows</div>
+          </div>
+
+          <div className="kpi-card kpi-card--muted">
+            <div className="kpi-top">
+              <span>ACTIVE MODEL</span>
+              <BrainCircuit size={18} />
+            </div>
+            <h2 className="model-name">{activeContext.model_name}</h2>
+            <div className="kpi-bottom">{activeContext.model_version}</div>
+          </div>
+        </section>
+
+        <section className="panel analytics-panel">
+          <div className="panel-heading">
+            <div>
+              <h3>Active Dataset Column Summary</h3>
+              <p>Observed schema, missing counts, and ranges from registered custom dataset</p>
+            </div>
+            <span className="panel-icon"><Database size={18} /></span>
+          </div>
+
+          <div className="lab-table-wrap" style={{ marginTop: 16 }}>
+            <table className="lab-table">
+              <thead>
+                <tr>
+                  <th>Column</th>
+                  <th>Kind</th>
+                  <th>Missing</th>
+                  <th>Unique</th>
+                  <th>Observed Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                {columns.map((col) => (
+                  <tr key={col.name}>
+                    <td><strong>{col.name}</strong></td>
+                    <td>{col.kind}</td>
+                    <td>{col.missing_count} ({col.missing_pct}%)</td>
+                    <td>{col.unique_count}</td>
+                    <td className="lab-muted-cell">
+                      {col.kind === "numeric" && col.numeric_stats?.min !== null
+                        ? `Min ${formatCleanNumber(col.numeric_stats.min)} · Max ${formatCleanNumber(col.numeric_stats.max)} · Avg ${formatCleanNumber(col.numeric_stats.mean)}`
+                        : Array.isArray(col.top_categories) && col.top_categories.length > 0
+                          ? col.top_categories.slice(0, 3).map((c) => `${c.value} (${c.count})`).join(", ")
+                          : col.inferred_dtype}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     );
   }
 
@@ -1064,6 +1287,97 @@ function App() {
   const [activePage, setActivePage] = useState("Overview");
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  const [activeContext, setActiveContext] = useState(null);
+  const [overviewData, setOverviewData] = useState(null);
+  const [activeLoading, setActiveLoading] = useState(true);
+  const [activeError, setActiveError] = useState("");
+  const [activatingModelId, setActivatingModelId] = useState("");
+  const [activationError, setActivationError] = useState("");
+
+  const fetchActiveState = useCallback(async () => {
+    const [ctxResp, ovResp] = await Promise.all([
+      fetch(`${API_BASE_URL}/active-model`),
+      fetch(`${API_BASE_URL}/overview`),
+    ]);
+    if (!ctxResp.ok) {
+      throw new Error(await readApiErrorMessage(ctxResp, "Failed to load active model context"));
+    }
+    if (!ovResp.ok) {
+      throw new Error(await readApiErrorMessage(ovResp, "Failed to load active overview"));
+    }
+    const [ctxJson, ovJson] = await Promise.all([ctxResp.json(), ovResp.json()]);
+    return { ctxJson, ovJson };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchActiveState()
+      .then(({ ctxJson, ovJson }) => {
+        if (!cancelled) {
+          setActiveContext(ctxJson);
+          setOverviewData(ovJson);
+          setActiveError("");
+          setActiveLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setActiveError(
+            err instanceof TypeError
+              ? "Unable to reach the backend server on port 8000."
+              : err instanceof Error && err.message
+                ? err.message
+                : "Failed to load active dataset/model context."
+          );
+          setActiveLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchActiveState]);
+
+  const handleActivateModel = async (modelId) => {
+    setActivatingModelId(modelId);
+    setActivationError("");
+    try {
+      const resp = await fetch(`${API_BASE_URL}/custom-lab/activate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: modelId }),
+      });
+      if (!resp.ok) {
+        throw new Error(await readApiErrorMessage(resp, "Model activation failed"));
+      }
+      const body = await resp.json();
+      if (body.active_context) {
+        setActiveContext(body.active_context);
+      }
+      const ovResp = await fetch(`${API_BASE_URL}/overview`);
+      if (!ovResp.ok) {
+        throw new Error(await readApiErrorMessage(ovResp, "Failed to refresh Overview metrics"));
+      }
+      setOverviewData(await ovResp.json());
+    } catch (err) {
+      setActivationError(
+        err instanceof TypeError
+          ? "Unable to reach the backend server during activation."
+          : err instanceof Error && err.message
+            ? err.message
+            : "Failed to activate selected model."
+      );
+    } finally {
+      setActivatingModelId("");
+    }
+  };
+
+  const activeConfusion = overviewData?.confusion_matrix || {};
+  const activeMetrics = overviewData?.metrics || {};
+  const activeDist = overviewData?.distribution || [];
+  const activeTestRows = overviewData?.split_metadata?.test_record_count ?? "—";
+  const negLabel = overviewData?.negative_label || "Normal";
+  const posLabel = overviewData?.positive_label || "Failure";
+
   return (
     <div className={`app-shell ${dark ? "dark" : "light"}`}>
       <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
@@ -1120,6 +1434,18 @@ function App() {
           </div>
 
           <div className="topbar-right">
+            {activeContext && !activeContext.is_baseline && (
+              <button
+                type="button"
+                className="topbar-baseline-btn"
+                onClick={() => handleActivateModel("ai4i_rf_v1")}
+                disabled={Boolean(activatingModelId)}
+                title="Switch back to preserved AI4I 2020 baseline"
+              >
+                <Power size={14} />
+                <span>AI4I Baseline</span>
+              </button>
+            )}
             <button
               className="icon-button theme-button"
               onClick={() => setDark(!dark)}
@@ -1137,186 +1463,254 @@ function App() {
               <h1>{activePage}</h1>
               <p>
                 {activePage === "Overview"
-                  ? "Monitor equipment health, machine failure patterns and model performance."
-                  : `Explore ${activePage.toLowerCase()} for your predictive maintenance system.`}
+                  ? "Monitor active dataset summary, class balance, and held-out model performance."
+                  : activePage === "Custom Dataset Lab"
+                    ? "Upload CSV datasets, validate target & features, train Random Forest models, and switch active models."
+                    : `Explore ${activePage.toLowerCase()} for the active predictive maintenance model.`}
               </p>
             </div>
             <div className="date-label">
               <Activity size={15} />
-              AI4I 2020 DATASET
+              {activeContext
+                ? `${activeContext.dataset_name.toUpperCase()} (v${activeContext.dataset_version}) · ${activeContext.model_name} (${activeContext.model_version})`
+                : "CONNECTING..."}
             </div>
           </div>
 
+          {activeContext?.active_model_error && (
+            <div className="risk-advisory-panel" role="alert" style={{ marginBottom: 18 }}>
+              <AlertTriangle size={17} />
+              <span>{activeContext.active_model_error}</span>
+            </div>
+          )}
+
           {activePage === "Overview" ? (
-            <>
-              <section className="kpi-grid">
-                <div className="kpi-card kpi-card--cyan">
-                  <div className="kpi-top">
-                    <span>TOTAL RECORDS</span>
-                    <Database size={18} />
-                  </div>
-                  <h2>10,000</h2>
-                  <div className="kpi-bottom">Dataset observations</div>
-                </div>
-
-                <div className="kpi-card kpi-card--amber">
-                  <div className="kpi-top">
-                    <span>FAILURE RECORDS</span>
-                    <AlertTriangle size={18} className="warning-icon" />
-                  </div>
-                  <h2>339</h2>
-                  <div className="kpi-bottom">3.39% of total records</div>
-                </div>
-
-                <div className="kpi-card kpi-card--green">
-                  <div className="kpi-top">
-                    <span>NORMAL RECORDS</span>
-                    <CircleCheck size={18} className="success-icon" />
-                  </div>
-                  <h2>9,661</h2>
-                  <div className="kpi-bottom">96.61% of total records</div>
-                </div>
-
-                <div className="kpi-card kpi-card--muted">
-                  <div className="kpi-top">
-                    <span>MODEL TYPE</span>
-                    <BrainCircuit size={18} />
-                  </div>
-                  <h2 className="model-name">Random Forest</h2>
-                  <div className="kpi-bottom">Class-weighted classifier</div>
-                </div>
+            activeLoading && !overviewData ? (
+              <section className="panel analytics-loading-panel">
+                <Activity size={22} className="spin-indicator" style={{ color: "var(--blue)" }} />
+                <p>Loading active model overview...</p>
               </section>
+            ) : activeError && !overviewData ? (
+              <section className="panel prediction-error">
+                <AlertTriangle size={20} />
+                <span>{activeError}</span>
+              </section>
+            ) : overviewData ? (
+              <>
+                <section className="kpi-grid">
+                  <div className="kpi-card kpi-card--cyan">
+                    <div className="kpi-top">
+                      <span>TOTAL RECORDS</span>
+                      <Database size={18} />
+                    </div>
+                    <h2>{overviewData.total_records.toLocaleString("en-IN")}</h2>
+                    <div className="kpi-bottom">
+                      {overviewData.usable_records !== overviewData.total_records
+                        ? `${overviewData.usable_records.toLocaleString("en-IN")} usable rows`
+                        : `${overviewData.dataset_name} (v${overviewData.dataset_version})`}
+                    </div>
+                  </div>
 
-              <section className="dashboard-grid">
-                <div className="panel distribution-panel">
+                  <div className="kpi-card kpi-card--amber">
+                    <div className="kpi-top">
+                      <span>{overviewData.is_baseline ? "FAILURE RECORDS" : `POSITIVE (${posLabel})`}</span>
+                      <AlertTriangle size={18} className="warning-icon" />
+                    </div>
+                    <h2>{overviewData.positive_records.toLocaleString("en-IN")}</h2>
+                    <div className="kpi-bottom">{overviewData.positive_percentage}% of usable records</div>
+                  </div>
+
+                  <div className="kpi-card kpi-card--green">
+                    <div className="kpi-top">
+                      <span>{overviewData.is_baseline ? "NORMAL RECORDS" : `NEGATIVE (${negLabel})`}</span>
+                      <CircleCheck size={18} className="success-icon" />
+                    </div>
+                    <h2>{overviewData.negative_records.toLocaleString("en-IN")}</h2>
+                    <div className="kpi-bottom">{overviewData.negative_percentage}% of usable records</div>
+                  </div>
+
+                  <div className="kpi-card kpi-card--muted">
+                    <div className="kpi-top">
+                      <span>ACTIVE MODEL</span>
+                      <BrainCircuit size={18} />
+                    </div>
+                    <h2 className="model-name">{overviewData.model_name}</h2>
+                    <div className="kpi-bottom">
+                      {overviewData.model_version} · {overviewData.is_baseline ? "AI4I Baseline" : "Custom"}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="dashboard-grid">
+                  <div className="panel distribution-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <h3>Dataset Distribution</h3>
+                        <p>
+                          Target &ldquo;{overviewData.target_column}&rdquo;: {posLabel} vs {negLabel}
+                        </p>
+                      </div>
+                      <span className="panel-icon"><Database size={18} /></span>
+                    </div>
+
+                    <div className="chart-container">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={activeDist}
+                            cx="50%"
+                            cy="50%"
+                            innerRadius={72}
+                            outerRadius={105}
+                            paddingAngle={3}
+                            dataKey="value"
+                            stroke="none"
+                            isAnimationActive={false}
+                          >
+                            {activeDist.map((item) => (
+                              <Cell key={item.name} fill={item.color} />
+                            ))}
+                          </Pie>
+                          <Tooltip
+                            position={{ y: 4 }}
+                            wrapperStyle={{ zIndex: 30, pointerEvents: "none", outline: "none" }}
+                            content={<DonutTooltip totalRecords={overviewData.usable_records} />}
+                          />
+                        </PieChart>
+                      </ResponsiveContainer>
+                      <div className="chart-center">
+                        <strong>{overviewData.usable_records.toLocaleString("en-IN")}</strong>
+                        <span>RECORDS</span>
+                      </div>
+                    </div>
+
+                    <div className="chart-legend">
+                      {activeDist.map((item) => (
+                        <div key={item.name}>
+                          <span style={{ background: item.color }} />
+                          {item.name}
+                          <strong>{item.value.toLocaleString("en-IN")}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="panel performance-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <h3>Model Performance</h3>
+                        <p>
+                          {overviewData.model_name} ({overviewData.model_version}) · Held-out test set
+                        </p>
+                      </div>
+                      <span className="panel-icon"><Gauge size={18} /></span>
+                    </div>
+
+                    <div className="performance-highlight">
+                      <div>
+                        <span>OVERALL ACCURACY</span>
+                        <h2>{formatMetricPercentage(activeMetrics.accuracy)}</h2>
+                      </div>
+                      <div className="accuracy-icon"><Activity size={23} /></div>
+                    </div>
+
+                    <div className="metric-grid">
+                      <div className="metric-item">
+                        <span>Precision</span>
+                        <strong>{formatMetricPercentage(activeMetrics.precision)}</strong>
+                      </div>
+                      <div className="metric-item">
+                        <span>Recall</span>
+                        <strong>{formatMetricPercentage(activeMetrics.recall)}</strong>
+                      </div>
+                      <div className="metric-item">
+                        <span>F1 Score</span>
+                        <strong>{formatMetricPercentage(activeMetrics.f1_score)}</strong>
+                      </div>
+                      <div className="metric-item">
+                        <span>ROC-AUC</span>
+                        <strong>{formatMetricPercentage(activeMetrics.roc_auc)}</strong>
+                      </div>
+                      <div className="metric-item">
+                        <span>PR-AUC</span>
+                        <strong>{formatMetricPercentage(activeMetrics.pr_auc)}</strong>
+                      </div>
+                    </div>
+
+                    <div className="performance-note">
+                      <AlertTriangle size={15} />
+                      {overviewData.warnings?.length > 0
+                        ? overviewData.warnings[0].message
+                        : "Precision and recall matter because minority failure cases are rare."}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="panel confusion-panel">
                   <div className="panel-heading">
                     <div>
-                      <h3>Dataset Distribution</h3>
-                      <p>Machine failure vs normal observations</p>
+                      <h3>Confusion Matrix</h3>
+                      <p>
+                        {overviewData.model_name} ({overviewData.model_version}) · Held-out test set (
+                        {typeof activeTestRows === "number" ? activeTestRows.toLocaleString("en-IN") : activeTestRows} records)
+                      </p>
                     </div>
-                    <span className="panel-icon"><Database size={18} /></span>
+                    <span className="panel-icon">
+                      <BrainCircuit size={19} />
+                    </span>
                   </div>
 
-                  <div className="chart-container">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={dataset}
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={72}
-                          outerRadius={105}
-                          paddingAngle={3}
-                          dataKey="value"
-                          stroke="none"
-                        >
-                          {dataset.map((item) => (
-                            <Cell key={item.name} fill={item.color} />
-                          ))}
-                        </Pie>
-                        <Tooltip
-                          position={{ y: 4 }}
-                          wrapperStyle={{ zIndex: 30, pointerEvents: "none", outline: "none" }}
-                          content={<DonutTooltip totalRecords={10000} />}
-                        />
-                      </PieChart>
-                    </ResponsiveContainer>
-                    <div className="chart-center">
-                      <strong>10,000</strong>
-                      <span>RECORDS</span>
+                  <div className="confusion-matrix">
+                    <div className="matrix-corner"></div>
+                    <div className="matrix-axis">Predicted: {negLabel}</div>
+                    <div className="matrix-axis">Predicted: {posLabel}</div>
+
+                    <div className="matrix-row-label">Actual: {negLabel}</div>
+                    <div className="matrix-cell true-value">
+                      <strong>{Number(activeConfusion.tn ?? 0).toLocaleString("en-IN")}</strong>
+                      <span>True Negative</span>
+                    </div>
+                    <div className="matrix-cell false-value">
+                      <strong>{Number(activeConfusion.fp ?? 0).toLocaleString("en-IN")}</strong>
+                      <span>False Positive</span>
+                    </div>
+
+                    <div className="matrix-row-label">Actual: {posLabel}</div>
+                    <div className="matrix-cell false-value">
+                      <strong>{Number(activeConfusion.fn ?? 0).toLocaleString("en-IN")}</strong>
+                      <span>False Negative</span>
+                    </div>
+                    <div className="matrix-cell true-value">
+                      <strong>{Number(activeConfusion.tp ?? 0).toLocaleString("en-IN")}</strong>
+                      <span>True Positive</span>
                     </div>
                   </div>
 
-                  <div className="chart-legend">
-                    {dataset.map((item) => (
-                      <div key={item.name}>
-                        <span style={{ background: item.color }} />
-                        {item.name}
-                        <strong>{item.value.toLocaleString("en-IN")}</strong>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="panel performance-panel">
-                  <div className="panel-heading">
-                    <div>
-                      <h3>Model Performance</h3>
-                      <p>Random Forest · Held-out test set</p>
-                    </div>
-                    <span className="panel-icon"><Gauge size={18} /></span>
-                  </div>
-
-                  <div className="performance-highlight">
-                    <div>
-                      <span>OVERALL ACCURACY</span>
-                      <h2>97.35%</h2>
-                    </div>
-                    <div className="accuracy-icon"><Activity size={23} /></div>
-                  </div>
-
-                  <div className="metric-grid">
-                    {metrics.slice(1).map((metric) => (
-                      <div className="metric-item" key={metric.name}>
-                        <span>{metric.name}</span>
-                        <strong>{metric.value}</strong>
-                      </div>
-                    ))}
-                  </div>
                   <div className="performance-note">
                     <AlertTriangle size={15} />
-                    Precision and recall matter because failure cases are rare.
+                    The model missed {Number(activeConfusion.fn ?? 0).toLocaleString("en-IN")} actual {posLabel} case(s) and generated {Number(activeConfusion.fp ?? 0).toLocaleString("en-IN")} false positive(s).
                   </div>
-                </div>
-              </section>
-              
-              <section className="panel confusion-panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>Confusion Matrix</h3>
-                    <p>Random Forest · Held-out test set (2,000 records)</p>
-                  </div>
-                  <span className="panel-icon">
-                    <BrainCircuit size={19} />
-                  </span>
-                </div>
-
-                <div className="confusion-matrix">
-                  <div className="matrix-corner"></div>
-                  <div className="matrix-axis">Predicted: Normal</div>
-                  <div className="matrix-axis">Predicted: Failure</div>
-
-                  <div className="matrix-row-label">Actual: Normal</div>
-                  <div className="matrix-cell true-value">
-                    <strong>1,894</strong>
-                    <span>True Negative</span>
-                  </div>
-                  <div className="matrix-cell false-value">
-                    <strong>38</strong>
-                    <span>False Positive</span>
-                  </div>
-
-                  <div className="matrix-row-label">Actual: Failure</div>
-                  <div className="matrix-cell false-value">
-                    <strong>15</strong>
-                    <span>False Negative</span>
-                  </div>
-                  <div className="matrix-cell true-value">
-                    <strong>53</strong>
-                    <span>True Positive</span>
-                  </div>
-                </div>
-
-                <div className="performance-note">
-                  <AlertTriangle size={15} />
-                  The model missed 15 actual failures and generated 38 false alarms.
-                </div>
-              </section>
-            </>
+                </section>
+              </>
+            ) : null
           ) : activePage === "Predictions" ? (
-            <PredictionPage />
+            <PredictionPage
+              key={activeContext ? `${activeContext.model_id}:${activeContext.is_baseline}` : "loading"}
+              activeContext={activeContext}
+            />
+          ) : activePage === "Custom Dataset Lab" ? (
+            <CustomLabPage
+              apiBaseUrl={API_BASE_URL}
+              activeContext={activeContext}
+              onActivateModel={handleActivateModel}
+              activatingModelId={activatingModelId}
+              activationError={activationError}
+            />
           ) : (
-            <DataAnalyticsPage />
+            <DataAnalyticsPage
+              key={activeContext ? `${activeContext.model_id}:${activeContext.dataset_id}` : "pending"}
+              activeContext={activeContext}
+            />
           )}
 
           <footer className="page-footer">

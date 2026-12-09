@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -62,13 +63,15 @@ class Phase2ShapTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.app = create_app()
+        cls._storage_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.app = create_app(storage_dir=Path(cls._storage_tmp.name))
         cls._ctx = TestClient(cls.app)
         cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
+        cls._storage_tmp.cleanup()
 
     def test_health_reports_explainer_ready(self) -> None:
         resp = self.client.get("/health")
@@ -210,23 +213,27 @@ class Phase2ShapTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 422)
 
     def test_explain_unavailable_when_shap_missing_or_dataset_missing(self) -> None:
-        with patch("backend.explainer.shap", None):
-            degraded_app = create_app()
-            with TestClient(degraded_app) as client:
-                health = client.get("/health")
-                self.assertEqual(health.status_code, 200)
-                self.assertFalse(health.json()["explainer_loaded"])
-                self.assertEqual(
-                    client.post("/predict", json=NORMAL_PAYLOAD).status_code, 200
-                )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            with patch("backend.explainer.shap", None):
+                degraded_app = create_app(storage_dir=Path(tmp_dir) / "s1")
+                with TestClient(degraded_app) as client:
+                    health = client.get("/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertFalse(health.json()["explainer_loaded"])
+                    self.assertEqual(
+                        client.post("/predict", json=NORMAL_PAYLOAD).status_code, 200
+                    )
+                    exp_resp = client.post("/explain", json=NORMAL_PAYLOAD)
+                    self.assertEqual(exp_resp.status_code, 503)
+                    self.assertIn("unavailable", exp_resp.json()["detail"].lower())
+
+            missing_csv_app = create_app(
+                csv_path=Path("data/missing_ai4i.csv"),
+                storage_dir=Path(tmp_dir) / "s2",
+            )
+            with TestClient(missing_csv_app) as client:
                 exp_resp = client.post("/explain", json=NORMAL_PAYLOAD)
                 self.assertEqual(exp_resp.status_code, 503)
-                self.assertIn("unavailable", exp_resp.json()["detail"].lower())
-
-        missing_csv_app = create_app(csv_path=Path("data/missing_ai4i.csv"))
-        with TestClient(missing_csv_app) as client:
-            exp_resp = client.post("/explain", json=NORMAL_PAYLOAD)
-            self.assertEqual(exp_resp.status_code, 503)
 
     def test_explain_returns_500_on_shap_runtime_or_additivity_error(self) -> None:
         with patch.object(

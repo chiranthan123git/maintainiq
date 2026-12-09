@@ -29,10 +29,14 @@ function formatSignedContribution(value) {
 }
 
 function formatInputValue(item) {
-  if (item.unit === "category") {
+  if (item.feature === "Type" && item.unit === "category") {
     return `Type ${item.input_value}`;
   }
-  return `${item.input_value} ${item.unit}`;
+  const num = typeof item.input_value === "number" ? Number(item.input_value.toFixed(6)) : item.input_value;
+  if (item.unit && item.unit !== "category") {
+    return `${num} ${item.unit}`;
+  }
+  return `${num}`;
 }
 
 export default function ShapExplanationPanel({ explanation }) {
@@ -91,7 +95,7 @@ export default function ShapExplanationPanel({ explanation }) {
           <strong className="shap-highlight">
             {explanation.predicted_failure_probability_raw.toFixed(4)} ({explanation.failure_probability}%)
           </strong>
-          <small>Random Forest failure prediction</small>
+          <small>{explanation.explained_class}</small>
         </div>
         <div className="shap-summary-item">
           <span>BASE + SUM(SHAP)</span>

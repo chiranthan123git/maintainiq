@@ -841,3 +841,79 @@ def load_registered_model_artifact(
         raise ValueError(f"SHA-256 integrity check failed for model '{model_id}'.")
 
     return joblib.load(artifact_full_path)
+
+
+def load_registered_shap_background(
+    db_path: Path,
+    storage_root: Path,
+    model_id: str,
+) -> dict[str, Any]:
+    """Verify registration and containment before loading a custom model's SHAP background."""
+    validate_safe_id(model_id, "model_id")
+    row = get_model(db_path, model_id)
+    if row is None:
+        raise FileNotFoundError(f"Model '{model_id}' is not registered.")
+    if int(row["is_baseline"]) != 0:
+        raise ValueError("Baseline model uses AI4I dataset directly for SHAP background.")
+    if row["status"] != "completed":
+        raise ValueError(f"Model '{model_id}' is not completed (status={row['status']!r}).")
+    if not bool(row["shap_supported"]) or not row["shap_bg_path"]:
+        reason = row.get("shap_unsupported_reason") or "SHAP background is unavailable for this model."
+        raise ValueError(reason)
+
+    shap_bg_full_path = resolve_managed_path(storage_root, row["shap_bg_path"])
+    if not shap_bg_full_path.is_file():
+        raise FileNotFoundError(f"SHAP background artifact does not exist for '{model_id}'.")
+
+    payload = joblib.load(shap_bg_full_path)
+    if not isinstance(payload, dict) or "background_df" not in payload:
+        raise ValueError(f"SHAP background artifact for '{model_id}' is invalid.")
+    return payload
+
+
+def set_active_model(db_path: Path, model_id: str) -> dict[str, Any]:
+    """Atomically persist active_dataset_id and active_model_id in app_state."""
+    validate_safe_id(model_id, "model_id")
+    updated_at = utc_now_iso()
+
+    conn = get_connection(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        model_row = conn.execute(
+            "SELECT model_id, dataset_id, status FROM models WHERE model_id = ?",
+            (model_id,),
+        ).fetchone()
+        if model_row is None:
+            raise KeyError(f"Model '{model_id}' is not registered.")
+        if str(model_row["status"]) != "completed":
+            raise ValueError(
+                f"Model '{model_id}' cannot be activated because status is '{model_row['status']}'."
+            )
+
+        dataset_id = str(model_row["dataset_id"])
+        ds_row = conn.execute(
+            "SELECT dataset_id FROM datasets WHERE dataset_id = ?",
+            (dataset_id,),
+        ).fetchone()
+        if ds_row is None:
+            raise KeyError(f"Dataset '{dataset_id}' for model '{model_id}' is not registered.")
+
+        conn.execute(
+            """
+            INSERT INTO app_state (id, active_dataset_id, active_model_id, updated_at)
+            VALUES (1, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                active_dataset_id = excluded.active_dataset_id,
+                active_model_id = excluded.active_model_id,
+                updated_at = excluded.updated_at
+            """,
+            (dataset_id, model_id, updated_at),
+        )
+        state_row = conn.execute("SELECT * FROM app_state WHERE id = 1").fetchone()
+        conn.commit()
+        return dict(state_row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

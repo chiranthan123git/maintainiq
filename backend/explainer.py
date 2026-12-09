@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -10,6 +11,11 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
+from backend.custom_inference import (
+    _resolve_positive_negative_indices,
+    extract_custom_feature_contributions,
+    validate_dynamic_inputs,
+)
 from backend.schemas import (
     ExplainResponse,
     FeatureContribution,
@@ -40,6 +46,8 @@ EXPLAINABILITY_DISCLAIMER = (
     "SHAP explains how the model arrived at its prediction. These contributions "
     "describe model behaviour and do not establish physical causes of machine failure."
 )
+
+CUSTOM_SHAP_ADDITIVITY_TOLERANCE = 1e-4
 
 ORIGINAL_FEATURE_METADATA: list[tuple[str, str, str, str]] = [
     ("Air temperature [K]", "Air Temperature", "air_temp", "K"),
@@ -258,4 +266,193 @@ class ShapExplainerService:
             top_positive_drivers=top_positive,
             top_negative_drivers=top_negative,
             disclaimer=EXPLAINABILITY_DISCLAIMER,
+        )
+
+
+def _extract_feature_group_slices(
+    preprocessor: Any,
+    expected_width: int,
+) -> dict[str, slice]:
+    """Map transformed ColumnTransformer column indices back to original feature names."""
+    groups: dict[str, slice] = {}
+    offset = 0
+
+    for name, transformer, cols in getattr(preprocessor, "transformers_", []):
+        if transformer == "drop" or cols is None or len(cols) == 0:
+            continue
+        col_names = [str(c) for c in cols]
+        if name == "num":
+            for col in col_names:
+                groups[col] = slice(offset, offset + 1)
+                offset += 1
+        elif name == "cat":
+            encoder = (
+                transformer.named_steps.get("encoder")
+                if hasattr(transformer, "named_steps")
+                else transformer
+            )
+            categories = getattr(encoder, "categories_", [])
+            if len(categories) != len(col_names):
+                raise RuntimeError("OneHotEncoder category metadata mismatch.")
+            for col, cats in zip(col_names, categories):
+                width = int(len(cats))
+                groups[col] = slice(offset, offset + width)
+                offset += width
+        else:
+            raise RuntimeError(f"Unsupported ColumnTransformer branch '{name}' for custom SHAP.")
+
+    if offset != expected_width:
+        raise RuntimeError(
+            f"Transformed feature width mismatch for SHAP grouping: mapped {offset}, expected {expected_width}."
+        )
+    return groups
+
+
+class CustomShapExplainerService:
+    """Cached interventional TreeExplainer service for registered custom Random Forest pipelines."""
+
+    def __init__(
+        self,
+        pipeline: Any,
+        *,
+        model_record: dict[str, Any],
+        dataset_record: dict[str, Any],
+        background_df: pd.DataFrame,
+    ) -> None:
+        if shap is None:
+            raise RuntimeError(f"SHAP library is unavailable: {_SHAP_IMPORT_ERROR}")
+        if not hasattr(pipeline, "named_steps"):
+            raise ValueError("Expected scikit-learn Pipeline with 'preprocessor' and 'classifier'.")
+        if "preprocessor" not in pipeline.named_steps or "classifier" not in pipeline.named_steps:
+            raise ValueError("Pipeline is missing required 'preprocessor' or 'classifier' step.")
+
+        self.pipeline = pipeline
+        self.preprocessor = pipeline.named_steps["preprocessor"]
+        self.classifier = pipeline.named_steps["classifier"]
+        self.model_record = dict(model_record)
+        self.dataset_record = dict(dataset_record)
+
+        raw_schema = model_record.get("feature_schema_json")
+        self.feature_schema: list[dict[str, Any]] = (
+            json.loads(raw_schema) if isinstance(raw_schema, str) else list(raw_schema or [])
+        )
+        self.feature_names = [str(item["name"]) for item in self.feature_schema]
+        self.feature_kinds = {
+            str(item["name"]): str(item.get("kind", "numeric")) for item in self.feature_schema
+        }
+        self.neg_idx, self.pos_idx = _resolve_positive_negative_indices(pipeline)
+
+        bg_ordered = background_df[self.feature_names].copy()
+        bg_transformed = np.asarray(self.preprocessor.transform(bg_ordered), dtype=np.float32)
+        self.background_sample_size = int(bg_transformed.shape[0])
+        self.feature_groups = _extract_feature_group_slices(
+            self.preprocessor, expected_width=int(bg_transformed.shape[1])
+        )
+        missing_groups = [name for name in self.feature_names if name not in self.feature_groups]
+        if missing_groups:
+            raise RuntimeError(f"Custom SHAP grouping missing feature(s): {missing_groups}")
+
+        self.explainer = shap.TreeExplainer(
+            self.classifier,
+            data=bg_transformed,
+            feature_perturbation="interventional",
+            model_output="probability",
+        )
+
+    def explain(
+        self,
+        *,
+        raw_inputs: dict[str, Any],
+        threshold: float = 0.5,
+    ) -> ExplainResponse:
+        """Compute grouped probability-scale SHAP contributions for the positive target class."""
+        validated_inputs, row_df, out_of_distribution, input_status, warnings = (
+            validate_dynamic_inputs(raw_inputs, self.feature_schema)
+        )
+
+        probabilities = self.pipeline.predict_proba(row_df)[0]
+        prob_neg_raw = float(probabilities[self.neg_idx])
+        prob_pos_raw = float(probabilities[self.pos_idx])
+        if not (math.isfinite(prob_neg_raw) and math.isfinite(prob_pos_raw)):
+            raise RuntimeError("Model returned non-finite probabilities.")
+
+        encoded_row = np.asarray(self.preprocessor.transform(row_df), dtype=np.float32)
+        shap_raw = self.explainer.shap_values(encoded_row)
+        if isinstance(shap_raw, list):
+            vec = np.asarray(shap_raw[self.pos_idx], dtype=np.float64).reshape(-1)
+        else:
+            arr = np.asarray(shap_raw, dtype=np.float64)
+            if arr.ndim == 3:
+                vec = arr[0, :, self.pos_idx]
+            elif arr.ndim == 2:
+                vec = arr[0]
+            else:
+                vec = arr.reshape(-1)
+
+        ev = np.asarray(self.explainer.expected_value, dtype=np.float64).reshape(-1)
+        base_value = float(ev[self.pos_idx] if len(ev) > 1 else ev[0])
+        if not (math.isfinite(base_value) and np.all(np.isfinite(vec))):
+            raise RuntimeError("Non-finite SHAP values encountered.")
+
+        grouped_values = [
+            float(np.sum(vec[self.feature_groups[feat_name]]))
+            for feat_name in self.feature_names
+        ]
+        reconstructed_raw = base_value + float(sum(grouped_values))
+        additivity_error = abs(reconstructed_raw - prob_pos_raw)
+        additivity_verified = additivity_error <= CUSTOM_SHAP_ADDITIVITY_TOLERANCE
+        if not additivity_verified:
+            raise RuntimeError(
+                f"Custom SHAP additivity check failed: base+sum={reconstructed_raw:.12f}, "
+                f"predicted={prob_pos_raw:.12f}, error={additivity_error:.3e} > "
+                f"{CUSTOM_SHAP_ADDITIVITY_TOLERANCE}."
+            )
+
+        contributions, top_positive, top_negative = extract_custom_feature_contributions(
+            feature_names=self.feature_names,
+            feature_kinds=self.feature_kinds,
+            input_values=validated_inputs,
+            grouped_shap_values=grouped_values,
+        )
+
+        pos_label = str(self.model_record["positive_label"])
+        neg_label = str(self.model_record["negative_label"])
+        is_positive = prob_pos_raw >= threshold
+
+        return ExplainResponse(
+            product_type=None,
+            predicted_class="Failure" if is_positive else "Normal",
+            predicted_label=pos_label if is_positive else neg_label,
+            normal_probability=round(prob_neg_raw * 100.0, 2),
+            failure_probability=round(prob_pos_raw * 100.0, 2),
+            threshold_used=threshold,
+            out_of_distribution=out_of_distribution,
+            input_status=input_status,
+            warnings=warnings,
+            explainer_method=(
+                f"TreeExplainer (interventional Shapley grouped across {len(self.feature_names)} "
+                "original features, raw probability output)"
+            ),
+            explained_class=f"{self.model_record['target_column']} = {pos_label} (positive)",
+            output_scale="probability",
+            background_sample_size=self.background_sample_size,
+            base_value=round(base_value, 6),
+            predicted_failure_probability_raw=round(prob_pos_raw, 6),
+            reconstructed_probability=round(reconstructed_raw, 6),
+            additivity_error=float(f"{additivity_error:.3e}"),
+            additivity_tolerance=CUSTOM_SHAP_ADDITIVITY_TOLERANCE,
+            additivity_verified=additivity_verified,
+            contributions=contributions,
+            top_positive_drivers=top_positive,
+            top_negative_drivers=top_negative,
+            disclaimer=EXPLAINABILITY_DISCLAIMER,
+            model_id=str(self.model_record["model_id"]),
+            model_name=str(self.model_record["name"]),
+            model_version=str(self.model_record["version"]),
+            dataset_id=str(self.dataset_record["dataset_id"]),
+            dataset_name=str(self.dataset_record["name"]),
+            dataset_version=int(self.dataset_record["version"]),
+            is_baseline=False,
+            positive_label=pos_label,
+            negative_label=neg_label,
         )

@@ -78,16 +78,28 @@ class InputWarning(BaseModel):
 
 
 class PredictResponse(BaseModel):
-    """Prediction result returned to the frontend."""
+    """Prediction result returned to the frontend (AI4I baseline and custom models)."""
 
-    product_type: str
-    predicted_class: Literal["Normal", "Failure"]
+    product_type: str | None = None
+    predicted_class: str
+    predicted_label: str | None = None
     normal_probability: float
     failure_probability: float
     threshold_used: float
     out_of_distribution: bool
     input_status: Literal["nominal", "out_of_distribution", "physically_inconsistent"]
     warnings: list[InputWarning] = Field(default_factory=list)
+    model_id: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    dataset_id: str | None = None
+    dataset_name: str | None = None
+    dataset_version: int | None = None
+    is_baseline: bool = True
+    target_column: str | None = None
+    positive_label: str | None = None
+    negative_label: str | None = None
+    inputs: dict[str, Any] | None = None
 
 
 class HealthResponse(BaseModel):
@@ -174,10 +186,11 @@ class FeatureContribution(BaseModel):
 
 
 class ExplainResponse(BaseModel):
-    """SHAP explanation for a single machine observation (Failure class 1)."""
+    """SHAP explanation for a single machine observation (positive failure/target class)."""
 
-    product_type: str
-    predicted_class: Literal["Normal", "Failure"]
+    product_type: str | None = None
+    predicted_class: str
+    predicted_label: str | None = None
     normal_probability: float
     failure_probability: float
     threshold_used: float
@@ -198,6 +211,15 @@ class ExplainResponse(BaseModel):
     top_positive_drivers: list[str]
     top_negative_drivers: list[str]
     disclaimer: str
+    model_id: str | None = None
+    model_name: str | None = None
+    model_version: str | None = None
+    dataset_id: str | None = None
+    dataset_name: str | None = None
+    dataset_version: int | None = None
+    is_baseline: bool = True
+    positive_label: str | None = None
+    negative_label: str | None = None
 
 
 class ProductAnalysisItem(BaseModel):
@@ -558,3 +580,112 @@ class ModelListResponse(BaseModel):
 
     models: list[ModelSummary]
     total: int
+
+
+# ---------------------------------------------------------------------------
+# Stage 2B — Active Model Switching & Dynamic Overview/Prediction Schemas
+# ---------------------------------------------------------------------------
+
+
+class DynamicPredictRequest(BaseModel):
+    """Dynamic prediction request mapped to active model feature_schema."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    inputs: dict[str, Any]
+    threshold: float = Field(
+        default=0.5,
+        gt=0.0,
+        lt=1.0,
+        description="Optional classification decision threshold in (0, 1).",
+    )
+
+    @field_validator("threshold", mode="before")
+    @classmethod
+    def validate_threshold(cls, value: Any) -> float:
+        return _validate_finite_numeric(value)
+
+
+class ActivateModelRequest(BaseModel):
+    """Request to switch active dataset/model in SQLite app_state."""
+
+    model_id: str = Field(..., min_length=3, max_length=64)
+
+
+class ActiveContextResponse(BaseModel):
+    """Unified active dataset + active model capability state for the UI."""
+
+    model_id: str
+    model_name: str
+    model_version: str
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    is_baseline: bool
+    storage_scope: Literal["baseline", "custom"]
+    algorithm: str
+    target_column: str
+    positive_label: str
+    negative_label: str
+    row_count: int
+    column_count: int
+    shap_supported: bool
+    shap_unsupported_reason: str | None = None
+    failure_modes_supported: bool
+    failure_modes_unsupported_reason: str | None = None
+    active_model_error: str | None = None
+    feature_columns: list[str]
+    feature_schema: list[dict[str, Any]]
+    metrics: dict[str, Any] | None = None
+    confusion_matrix: dict[str, Any] | None = None
+    split_metadata: dict[str, Any] | None = None
+    warnings: list[ValidationIssue] = Field(default_factory=list)
+    updated_at: str | None = None
+
+
+class ActivateModelResponse(BaseModel):
+    """Confirmation of atomic model activation."""
+
+    activated: bool
+    message: str
+    active_context: ActiveContextResponse
+
+
+class OverviewDistributionItem(BaseModel):
+    """One slice in the Overview class distribution donut chart."""
+
+    name: str
+    value: int
+    percentage: float
+    color: str
+
+
+class OverviewResponse(BaseModel):
+    """Dynamic Overview metrics and class breakdown computed strictly from active model/dataset."""
+
+    model_id: str
+    model_name: str
+    model_version: str
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    is_baseline: bool
+    storage_scope: Literal["baseline", "custom"]
+    algorithm: str
+    target_column: str
+    positive_label: str
+    negative_label: str
+    total_records: int
+    usable_records: int
+    positive_records: int
+    negative_records: int
+    positive_percentage: float
+    negative_percentage: float
+    distribution: list[OverviewDistributionItem]
+    shap_supported: bool
+    shap_unsupported_reason: str | None = None
+    failure_modes_supported: bool
+    metrics: dict[str, Any]
+    confusion_matrix: dict[str, Any]
+    split_metadata: dict[str, Any]
+    warnings: list[ValidationIssue] = Field(default_factory=list)

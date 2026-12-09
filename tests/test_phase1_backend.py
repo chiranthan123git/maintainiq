@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,13 +45,15 @@ class Phase1BackendTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.app = create_app()
+        cls._storage_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.app = create_app(storage_dir=Path(cls._storage_tmp.name))
         cls._ctx = TestClient(cls.app)
         cls.client = cls._ctx.__enter__()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._ctx.__exit__(None, None, None)
+        cls._storage_tmp.cleanup()
 
     def test_health_ok(self) -> None:
         resp = self.client.get("/health")
@@ -65,18 +68,22 @@ class Phase1BackendTests(unittest.TestCase):
         self.assertIn("scikit_learn_version", body)
 
     def test_health_degraded_returns_503(self) -> None:
-        degraded_app = create_app(model_path=Path("models/does_not_exist.joblib"))
-        with TestClient(degraded_app) as client:
-            resp = client.get("/health")
-            self.assertEqual(resp.status_code, 503)
-            body = resp.json()
-            self.assertEqual(body["status"], "error")
-            self.assertFalse(body["model_loaded"])
-            self.assertIsNotNone(body["model_error"])
-            self.assertIn("model_path", body)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            degraded_app = create_app(
+                model_path=Path("models/does_not_exist.joblib"),
+                storage_dir=Path(tmp_dir),
+            )
+            with TestClient(degraded_app) as client:
+                resp = client.get("/health")
+                self.assertEqual(resp.status_code, 503)
+                body = resp.json()
+                self.assertEqual(body["status"], "error")
+                self.assertFalse(body["model_loaded"])
+                self.assertIsNotNone(body["model_error"])
+                self.assertIn("model_path", body)
 
-            pred_resp = client.post("/predict", json=NORMAL_PAYLOAD)
-            self.assertEqual(pred_resp.status_code, 503)
+                pred_resp = client.post("/predict", json=NORMAL_PAYLOAD)
+                self.assertEqual(pred_resp.status_code, 503)
 
     def test_rejects_nan_and_infinities_cleanly_without_500(self) -> None:
         raw_cases = [
