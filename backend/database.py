@@ -84,6 +84,49 @@ CREATE TABLE IF NOT EXISTS app_state (
 CREATE INDEX IF NOT EXISTS idx_datasets_created_at ON datasets(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_dataset_id ON models(dataset_id, version_num DESC);
 CREATE INDEX IF NOT EXISTS idx_models_created_at ON models(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS prediction_history (
+    prediction_id              TEXT PRIMARY KEY,
+    created_at                 TEXT NOT NULL,
+    updated_at                 TEXT NOT NULL,
+    dataset_id                 TEXT NOT NULL,
+    dataset_name               TEXT NOT NULL,
+    dataset_version            INTEGER NOT NULL,
+    model_id                   TEXT NOT NULL,
+    model_name                 TEXT NOT NULL,
+    model_version              TEXT NOT NULL,
+    algorithm                  TEXT NOT NULL,
+    is_baseline                INTEGER NOT NULL CHECK (is_baseline IN (0, 1)),
+    prediction_type            TEXT NOT NULL CHECK (prediction_type IN ('baseline_ai4i', 'custom_binary')),
+    target_column              TEXT NOT NULL,
+    positive_label             TEXT NOT NULL,
+    negative_label             TEXT NOT NULL,
+    predicted_class            TEXT NOT NULL CHECK (predicted_class IN ('Normal', 'Failure')),
+    predicted_label            TEXT NOT NULL,
+    normal_probability         REAL NOT NULL,
+    failure_probability        REAL NOT NULL,
+    classification_threshold   REAL NOT NULL,
+    input_status               TEXT NOT NULL CHECK (input_status IN ('nominal', 'out_of_distribution', 'physically_inconsistent')),
+    out_of_distribution        INTEGER NOT NULL CHECK (out_of_distribution IN (0, 1)),
+    inputs_json                TEXT NOT NULL,
+    inputs_fingerprint         TEXT NOT NULL,
+    warnings_json              TEXT NOT NULL DEFAULT '[]',
+    shap_supported             INTEGER NOT NULL DEFAULT 0 CHECK (shap_supported IN (0, 1)),
+    shap_json                  TEXT,
+    shap_generated_at          TEXT,
+    failure_modes_supported    INTEGER NOT NULL DEFAULT 0 CHECK (failure_modes_supported IN (0, 1)),
+    failure_modes_json         TEXT,
+    failure_modes_generated_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_created_at
+    ON prediction_history(created_at DESC, prediction_id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_model_created
+    ON prediction_history(model_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_dataset_created
+    ON prediction_history(dataset_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_class_created
+    ON prediction_history(predicted_class, created_at DESC);
 """
 
 
@@ -127,14 +170,47 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+_CURRENT_SCHEMA_VERSION = 2
+
+_HISTORY_OPTIONAL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+    ("inputs_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("shap_supported", "INTEGER NOT NULL DEFAULT 0"),
+    ("shap_json", "TEXT"),
+    ("shap_generated_at", "TEXT"),
+    ("failure_modes_supported", "INTEGER NOT NULL DEFAULT 0"),
+    ("failure_modes_json", "TEXT"),
+    ("failure_modes_generated_at", "TEXT"),
+)
+
+
+def _apply_migrations(conn: sqlite3.Connection) -> None:
+    """Safely upgrade pre-Stage-3 databases without modifying existing registry rows."""
+    row = conn.execute("PRAGMA user_version;").fetchone()
+    version = int(row[0]) if row is not None else 0
+    if version >= _CURRENT_SCHEMA_VERSION:
+        return
+
+    existing_cols = {
+        str(info[1])
+        for info in conn.execute("PRAGMA table_info(prediction_history);").fetchall()
+    }
+    for col_name, col_def in _HISTORY_OPTIONAL_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE prediction_history ADD COLUMN {col_name} {col_def};")
+
+    conn.execute(f"PRAGMA user_version = {_CURRENT_SCHEMA_VERSION};")
+
+
 def init_database(db_path: Path) -> None:
-    """Initialize SQLite WAL mode, tables, and indexes idempotently."""
+    """Initialize SQLite WAL mode, tables, indexes, and non-destructive migrations."""
     db_file = Path(db_path)
     db_file.parent.mkdir(parents=True, exist_ok=True)
     conn = get_connection(db_file)
     try:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(_SCHEMA_SQL)
+        _apply_migrations(conn)
         conn.commit()
     finally:
         conn.close()

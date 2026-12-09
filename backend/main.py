@@ -19,11 +19,11 @@ import logging
 import math
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import joblib
 import sklearn
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -37,6 +37,20 @@ from backend.custom_inference import (
     enrich_baseline_predict_response,
     normalize_baseline_inputs_dict,
     predict_custom_observation,
+    validate_dynamic_inputs,
+)
+from backend.history import (
+    HistoryAssociationError,
+    HistoryNotFoundError,
+    attach_failure_modes_to_record,
+    attach_shap_to_record,
+    create_prediction_record,
+    delete_history_record,
+    get_history_detail,
+    get_history_filter_options,
+    get_history_record_raw,
+    list_history_records,
+    verify_history_association,
 )
 from backend.database import (
     ensure_storage_layout,
@@ -80,12 +94,16 @@ from backend.schemas import (
     DatasetDetailResponse,
     DatasetInspectionResponse,
     DatasetListResponse,
+    DeleteHistoryResponse,
     DynamicPredictRequest,
     EvaluationResponse,
     ExplainResponse,
     FailureModesEvaluationResponse,
     FailureModesResponse,
     HealthResponse,
+    HistoryDetailResponse,
+    HistoryFilterOptionsResponse,
+    HistoryListResponse,
     ModelDetailResponse,
     ModelListResponse,
     OverviewResponse,
@@ -499,6 +517,131 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _active_identity_info() -> tuple[str, str, bool, bool, bool]:
+        model_rec = getattr(application.state, "active_model_record", None)
+        if model_rec is None:
+            is_base = True
+            return (
+                BASELINE_MODEL_ID,
+                "v1.0-baseline",
+                True,
+                bool(getattr(application.state, "explainer_loaded", False)),
+                bool(getattr(application.state, "failure_modes_loaded", False)),
+            )
+        is_base = bool(model_rec.get("is_baseline"))
+        shap_ok = (
+            bool(getattr(application.state, "explainer_loaded", False))
+            if is_base
+            else (
+                bool(model_rec.get("shap_supported"))
+                and getattr(application.state, "active_explainer", None) is not None
+            )
+        )
+        fm_ok = is_base and bool(getattr(application.state, "failure_modes_loaded", False))
+        return (
+            str(model_rec["model_id"]),
+            str(model_rec["version"]),
+            is_base,
+            shap_ok,
+            fm_ok,
+        )
+
+    def _persist_prediction_safely(response: PredictResponse) -> PredictResponse:
+        storage_root = getattr(application.state, "storage_root", None)
+        db_path = getattr(application.state, "db_path", None)
+        if (
+            not getattr(application.state, "storage_ready", False)
+            or not getattr(application.state, "database_ok", False)
+            or db_path is None
+        ):
+            err_msg = sanitize_error_message(
+                getattr(application.state, "storage_error", None)
+                or "Persistent history storage is unavailable.",
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            return response.model_copy(
+                update={
+                    "prediction_id": None,
+                    "history_saved": False,
+                    "history_error": err_msg,
+                }
+            )
+
+        _, _, _, shap_ok, fm_ok = _active_identity_info()
+        try:
+            pred_id = create_prediction_record(
+                db_path,
+                response=response,
+                model_record=getattr(application.state, "active_model_record", None),
+                dataset_record=getattr(application.state, "active_dataset_record", None),
+                shap_supported=shap_ok,
+                failure_modes_supported=fm_ok,
+            )
+            return response.model_copy(
+                update={
+                    "prediction_id": pred_id,
+                    "history_saved": True,
+                    "history_error": None,
+                }
+            )
+        except Exception as exc:
+            logger.exception("Prediction succeeded, but failed to persist history record")
+            safe_err = sanitize_error_message(
+                f"Prediction succeeded, but saving to history failed: {exc}",
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            return response.model_copy(
+                update={
+                    "prediction_id": None,
+                    "history_saved": False,
+                    "history_error": safe_err,
+                }
+            )
+
+    def _verify_record_association(
+        safe_prediction_id: str,
+        *,
+        candidate_inputs: dict[str, Any],
+        expected_threshold: float | None,
+        require_baseline: bool,
+    ) -> dict[str, Any]:
+        storage_root, db_path = _require_storage()
+        record = get_history_record_raw(db_path, safe_prediction_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Prediction record '{safe_prediction_id}' was not found.",
+            )
+        active_model_id, active_model_version, _, _, _ = _active_identity_info()
+        try:
+            verify_history_association(
+                record,
+                active_model_id=active_model_id,
+                active_model_version=active_model_version,
+                candidate_inputs=candidate_inputs,
+                expected_threshold=expected_threshold,
+                require_baseline=require_baseline,
+            )
+        except HistoryAssociationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=422, detail=safe_detail) from exc
+        return record
+
+    def _compute_baseline_shap(parsed: PredictRequest) -> ExplainResponse:
+        return application.state.explainer.explain(parsed)
+
+    def _compute_custom_shap(raw_inputs: dict[str, Any], threshold: float) -> ExplainResponse:
+        active_explainer = getattr(application.state, "active_explainer", None)
+        return active_explainer.explain(raw_inputs=raw_inputs, threshold=threshold)
+
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
         _request: Request, exc: RequestValidationError
@@ -672,13 +815,14 @@ def create_app(
                 baseline_inputs = {
                     col: getattr(parsed, attr) for col, attr in BASELINE_AI4I_FEATURE_MAP
                 }
-                return enrich_baseline_predict_response(base_resp, baseline_inputs)
+                enriched = enrich_baseline_predict_response(base_resp, baseline_inputs)
             except Exception as exc:
                 logger.exception("Unexpected model inference failure")
                 raise HTTPException(
                     status_code=500,
                     detail="Internal model inference error.",
                 ) from exc
+            return _persist_prediction_safely(enriched)
 
         # Active model is custom
         if "inputs" not in body:
@@ -709,7 +853,7 @@ def create_app(
             )
 
         try:
-            return predict_custom_observation(
+            custom_resp = predict_custom_observation(
                 active_pipeline,
                 model_record=model_rec,
                 dataset_record=dataset_rec,
@@ -724,11 +868,20 @@ def create_app(
                 status_code=500,
                 detail="Internal model inference error.",
             ) from exc
+        return _persist_prediction_safely(custom_resp)
 
     @application.post("/explain", response_model=ExplainResponse)
-    async def explain(raw_request: Request) -> ExplainResponse | JSONResponse:
-        """Compute SHAP feature contributions for the currently active baseline or custom model."""
+    async def explain(
+        raw_request: Request,
+        prediction_id: str | None = Query(default=None),
+    ) -> ExplainResponse | JSONResponse:
+        """Compute SHAP feature contributions for the active model, optionally attaching to history."""
         _ensure_initialized()
+        safe_prediction_id = (
+            _validate_id_or_400(prediction_id, "prediction_id")
+            if prediction_id is not None
+            else None
+        )
         body = await _read_json_dict(raw_request)
 
         if _active_model_is_baseline():
@@ -759,14 +912,51 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+            if safe_prediction_id is not None:
+                candidate_inputs = {
+                    col: getattr(parsed, attr) for col, attr in BASELINE_AI4I_FEATURE_MAP
+                }
+                _verify_record_association(
+                    safe_prediction_id,
+                    candidate_inputs=candidate_inputs,
+                    expected_threshold=float(parsed.threshold),
+                    require_baseline=False,
+                )
+
             try:
-                return application.state.explainer.explain(parsed)
+                expl_resp = _compute_baseline_shap(parsed)
             except Exception as exc:
                 logger.exception("SHAP explanation computation failed")
                 raise HTTPException(
                     status_code=500,
                     detail=f"SHAP explanation computation failed: {exc}",
                 ) from exc
+
+            if safe_prediction_id is None:
+                return expl_resp
+
+            storage_root = getattr(application.state, "storage_root", None)
+            db_path = getattr(application.state, "db_path", None)
+            try:
+                return attach_shap_to_record(
+                    db_path,
+                    prediction_id=safe_prediction_id,
+                    explain_response=expl_resp,
+                )
+            except Exception as exc:
+                logger.exception("SHAP computed, but attachment to %s failed", safe_prediction_id)
+                safe_err = sanitize_error_message(
+                    f"SHAP explanation succeeded, but attaching to history failed: {exc}",
+                    storage_root=storage_root,
+                    project_root=PROJECT_ROOT,
+                )
+                return expl_resp.model_copy(
+                    update={
+                        "prediction_id": safe_prediction_id,
+                        "history_attached": False,
+                        "history_error": safe_err,
+                    }
+                )
 
         # Active model is custom
         model_rec = getattr(application.state, "active_model_record", None)
@@ -798,11 +988,22 @@ def create_app(
                 content={"detail": _sanitize_for_json(exc.errors())},
             )
 
+        feature_schema = json.loads(model_rec.get("feature_schema_json") or "[]")
         try:
-            return active_explainer.explain(
-                raw_inputs=dyn_req.inputs,
-                threshold=dyn_req.threshold,
+            validated_inputs, _, _, _, _ = validate_dynamic_inputs(dyn_req.inputs, feature_schema)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if safe_prediction_id is not None:
+            _verify_record_association(
+                safe_prediction_id,
+                candidate_inputs=validated_inputs,
+                expected_threshold=float(dyn_req.threshold),
+                require_baseline=False,
             )
+
+        try:
+            expl_resp = _compute_custom_shap(validated_inputs, float(dyn_req.threshold))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
@@ -815,10 +1016,44 @@ def create_app(
             logger.exception("Custom SHAP explanation computation failed")
             raise HTTPException(status_code=500, detail=safe_detail) from exc
 
+        if safe_prediction_id is None:
+            return expl_resp
+
+        storage_root = getattr(application.state, "storage_root", None)
+        db_path = getattr(application.state, "db_path", None)
+        try:
+            return attach_shap_to_record(
+                db_path,
+                prediction_id=safe_prediction_id,
+                explain_response=expl_resp,
+            )
+        except Exception as exc:
+            logger.exception("Custom SHAP computed, but attachment to %s failed", safe_prediction_id)
+            safe_err = sanitize_error_message(
+                f"SHAP explanation succeeded, but attaching to history failed: {exc}",
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            return expl_resp.model_copy(
+                update={
+                    "prediction_id": safe_prediction_id,
+                    "history_attached": False,
+                    "history_error": safe_err,
+                }
+            )
+
     @application.post("/predict-failure-modes", response_model=FailureModesResponse)
-    async def predict_failure_modes(request: PredictRequest) -> FailureModesResponse:
+    async def predict_failure_modes(
+        request: PredictRequest,
+        prediction_id: str | None = Query(default=None),
+    ) -> FailureModesResponse:
         """Predict independent probabilities for TWF, HDF, PWF, OSF, and RNF (AI4I baseline only)."""
         _ensure_initialized()
+        safe_prediction_id = (
+            _validate_id_or_400(prediction_id, "prediction_id")
+            if prediction_id is not None
+            else None
+        )
         if not _active_model_is_baseline():
             raise HTTPException(status_code=409, detail=FAILURE_MODES_UNSUPPORTED_REASON)
 
@@ -834,14 +1069,51 @@ def create_app(
                 ),
             )
 
+        if safe_prediction_id is not None:
+            candidate_inputs = {
+                col: getattr(request, attr) for col, attr in BASELINE_AI4I_FEATURE_MAP
+            }
+            _verify_record_association(
+                safe_prediction_id,
+                candidate_inputs=candidate_inputs,
+                expected_threshold=None,
+                require_baseline=True,
+            )
+
         try:
-            return application.state.failure_modes.predict(request)
+            fm_resp = application.state.failure_modes.predict(request)
         except Exception as exc:
             logger.exception("Failure-mode inference failed")
             raise HTTPException(
                 status_code=500,
                 detail=f"Failure-mode inference failed: {exc}",
             ) from exc
+
+        if safe_prediction_id is None:
+            return fm_resp
+
+        storage_root = getattr(application.state, "storage_root", None)
+        db_path = getattr(application.state, "db_path", None)
+        try:
+            return attach_failure_modes_to_record(
+                db_path,
+                prediction_id=safe_prediction_id,
+                failure_modes_response=fm_resp,
+            )
+        except Exception as exc:
+            logger.exception("Failure-mode analysis succeeded, but attachment to %s failed", safe_prediction_id)
+            safe_err = sanitize_error_message(
+                f"Failure-mode analysis succeeded, but attaching to history failed: {exc}",
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            return fm_resp.model_copy(
+                update={
+                    "prediction_id": safe_prediction_id,
+                    "history_attached": False,
+                    "history_error": safe_err,
+                }
+            )
 
     @application.get(
         "/failure-modes/evaluation",
@@ -885,6 +1157,272 @@ def create_app(
                 detail=f"Model evaluation summary unavailable: {application.state.evaluation_error}",
             )
         return application.state.evaluation_cache
+
+    # -----------------------------------------------------------------------
+    # Stage 3 — Persistent Prediction History Endpoints
+    # -----------------------------------------------------------------------
+
+    @application.get("/history", response_model=HistoryListResponse)
+    async def history_list(
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        q: str | None = Query(default=None, max_length=120),
+        predicted_class: Literal["Normal", "Failure"] | None = Query(default=None),
+        prediction_type: Literal["baseline_ai4i", "custom_binary"] | None = Query(default=None),
+        input_status: Literal["nominal", "out_of_distribution", "physically_inconsistent"] | None = Query(default=None),
+        model_id: str | None = Query(default=None),
+        dataset_id: str | None = Query(default=None),
+        has_shap: bool | None = Query(default=None),
+        has_failure_modes: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List saved prediction history with pagination, search, and filters."""
+        storage_root, db_path = _require_storage()
+        safe_model_id = _validate_id_or_400(model_id, "model_id") if model_id is not None else None
+        safe_dataset_id = _validate_id_or_400(dataset_id, "dataset_id") if dataset_id is not None else None
+        try:
+            return list_history_records(
+                db_path,
+                limit=limit,
+                offset=offset,
+                q=q,
+                predicted_class=predicted_class,
+                prediction_type=prediction_type,
+                input_status=input_status,
+                model_id=safe_model_id,
+                dataset_id=safe_dataset_id,
+                has_shap=has_shap,
+                has_failure_modes=has_failure_modes,
+            )
+        except Exception as exc:
+            logger.exception("Failed to list prediction history")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/history/filters", response_model=HistoryFilterOptionsResponse)
+    async def history_filters() -> dict[str, Any]:
+        """Return distinct historical model and dataset identities for filter controls."""
+        storage_root, db_path = _require_storage()
+        try:
+            return get_history_filter_options(db_path)
+        except Exception as exc:
+            logger.exception("Failed to query prediction history filter options")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/history/{prediction_id}", response_model=HistoryDetailResponse)
+    async def history_detail(prediction_id: str) -> dict[str, Any]:
+        """Retrieve a complete immutable prediction snapshot without model recalculation."""
+        storage_root, db_path = _require_storage()
+        safe_prediction_id = _validate_id_or_400(prediction_id, "prediction_id")
+        try:
+            detail = get_history_detail(
+                db_path,
+                storage_root,
+                prediction_id=safe_prediction_id,
+                active_model_id=getattr(application.state, "active_model_id", None),
+                baseline_model_loaded=bool(getattr(application.state, "model_loaded", False)),
+            )
+            if detail is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Prediction record '{safe_prediction_id}' was not found.",
+                )
+            return detail
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to read prediction history detail %s", safe_prediction_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.delete("/history/{prediction_id}", response_model=DeleteHistoryResponse)
+    async def history_delete(prediction_id: str) -> dict[str, Any]:
+        """Delete a single prediction history record and its associated analyses."""
+        storage_root, db_path = _require_storage()
+        safe_prediction_id = _validate_id_or_400(prediction_id, "prediction_id")
+        try:
+            deleted = delete_history_record(db_path, safe_prediction_id)
+            if not deleted:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Prediction record '{safe_prediction_id}' was not found.",
+                )
+            return {
+                "deleted": True,
+                "prediction_id": safe_prediction_id,
+                "message": f"Deleted prediction record '{safe_prediction_id}'.",
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to delete prediction history %s", safe_prediction_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.post("/history/{prediction_id}/shap", response_model=ExplainResponse)
+    async def history_attach_shap(prediction_id: str) -> ExplainResponse:
+        """Compute and attach server-side SHAP explanation to an existing history record."""
+        storage_root, db_path = _require_storage()
+        safe_prediction_id = _validate_id_or_400(prediction_id, "prediction_id")
+        record = get_history_record_raw(db_path, safe_prediction_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Prediction record '{safe_prediction_id}' was not found.",
+            )
+
+        stored_inputs = json.loads(record.get("inputs_json") or "{}")
+        stored_threshold = float(record["classification_threshold"])
+        _verify_record_association(
+            safe_prediction_id,
+            candidate_inputs=stored_inputs,
+            expected_threshold=stored_threshold,
+            require_baseline=False,
+        )
+
+        if _active_model_is_baseline():
+            if not application.state.model_loaded or application.state.pipeline is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"ML model is not loaded: {application.state.model_error}",
+                )
+            if not application.state.explainer_loaded or application.state.explainer is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"SHAP explainer is unavailable: {application.state.explainer_error}",
+                )
+            mapped = normalize_baseline_inputs_dict(stored_inputs)
+            mapped["threshold"] = stored_threshold
+            parsed = PredictRequest.model_validate(mapped)
+            try:
+                expl_resp = _compute_baseline_shap(parsed)
+            except Exception as exc:
+                logger.exception("SHAP computation failed for history %s", safe_prediction_id)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"SHAP explanation computation failed: {exc}",
+                ) from exc
+        else:
+            model_rec = getattr(application.state, "active_model_record", None)
+            active_explainer = getattr(application.state, "active_explainer", None)
+            if model_rec is None:
+                raise HTTPException(status_code=503, detail="Active custom model metadata unavailable.")
+            if not bool(model_rec.get("shap_supported")) or active_explainer is None:
+                reason = (
+                    getattr(application.state, "active_explainer_error", None)
+                    or model_rec.get("shap_unsupported_reason")
+                    or "SHAP explanations are unsupported for the active custom model."
+                )
+                raise HTTPException(status_code=409, detail=reason)
+            try:
+                expl_resp = _compute_custom_shap(stored_inputs, stored_threshold)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except Exception as exc:
+                safe_detail = sanitize_error_message(
+                    f"SHAP explanation computation failed: {exc}",
+                    storage_root=storage_root,
+                    project_root=PROJECT_ROOT,
+                )
+                logger.exception("Custom SHAP computation failed for history %s", safe_prediction_id)
+                raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+        try:
+            return attach_shap_to_record(
+                db_path,
+                prediction_id=safe_prediction_id,
+                explain_response=expl_resp,
+            )
+        except HistoryNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed persisting SHAP to history %s", safe_prediction_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.post("/history/{prediction_id}/failure-modes", response_model=FailureModesResponse)
+    async def history_attach_failure_modes(prediction_id: str) -> FailureModesResponse:
+        """Compute and attach server-side AI4I failure-mode analysis to a history record."""
+        storage_root, db_path = _require_storage()
+        safe_prediction_id = _validate_id_or_400(prediction_id, "prediction_id")
+        record = get_history_record_raw(db_path, safe_prediction_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Prediction record '{safe_prediction_id}' was not found.",
+            )
+
+        if not _active_model_is_baseline():
+            raise HTTPException(status_code=409, detail=FAILURE_MODES_UNSUPPORTED_REASON)
+
+        if (
+            not application.state.failure_modes_loaded
+            or application.state.failure_modes is None
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Failure-mode prediction models are unavailable: "
+                    f"{application.state.failure_modes_error}"
+                ),
+            )
+
+        stored_inputs = json.loads(record.get("inputs_json") or "{}")
+        _verify_record_association(
+            safe_prediction_id,
+            candidate_inputs=stored_inputs,
+            expected_threshold=None,
+            require_baseline=True,
+        )
+
+        mapped = normalize_baseline_inputs_dict(stored_inputs)
+        mapped["threshold"] = float(record["classification_threshold"])
+        parsed = PredictRequest.model_validate(mapped)
+        try:
+            fm_resp = application.state.failure_modes.predict(parsed)
+        except Exception as exc:
+            logger.exception("Failure-mode inference failed for history %s", safe_prediction_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failure-mode inference failed: {exc}",
+            ) from exc
+
+        try:
+            return attach_failure_modes_to_record(
+                db_path,
+                prediction_id=safe_prediction_id,
+                failure_modes_response=fm_resp,
+            )
+        except HistoryNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed persisting failure-modes to history %s", safe_prediction_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
 
     # -----------------------------------------------------------------------
     # Stage 2A — Custom Dataset Lab, Training & Model Registry Endpoints

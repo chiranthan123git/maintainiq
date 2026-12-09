@@ -100,6 +100,9 @@ class PredictResponse(BaseModel):
     positive_label: str | None = None
     negative_label: str | None = None
     inputs: dict[str, Any] | None = None
+    prediction_id: str | None = None
+    history_saved: bool = False
+    history_error: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -157,6 +160,9 @@ class FailureModesResponse(BaseModel):
     warnings: list[InputWarning] = Field(default_factory=list)
     coexistence_note: str
     synthetic_disclaimer: str
+    prediction_id: str | None = None
+    history_attached: bool = False
+    history_error: str | None = None
 
 
 class FailureModesEvaluationResponse(BaseModel):
@@ -220,6 +226,9 @@ class ExplainResponse(BaseModel):
     is_baseline: bool = True
     positive_label: str | None = None
     negative_label: str | None = None
+    prediction_id: str | None = None
+    history_attached: bool = False
+    history_error: str | None = None
 
 
 class ProductAnalysisItem(BaseModel):
@@ -689,3 +698,119 @@ class OverviewResponse(BaseModel):
     confusion_matrix: dict[str, Any]
     split_metadata: dict[str, Any]
     warnings: list[ValidationIssue] = Field(default_factory=list)
+
+
+class HistorySummaryItem(BaseModel):
+    """Lightweight paginated prediction history row (omits bulky analysis payloads)."""
+
+    prediction_id: str
+    created_at: str
+    updated_at: str
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    model_id: str
+    model_name: str
+    model_version: str
+    algorithm: str
+    is_baseline: bool
+    prediction_type: Literal["baseline_ai4i", "custom_binary"]
+    target_column: str
+    positive_label: str
+    negative_label: str
+    predicted_class: str
+    predicted_label: str
+    normal_probability: float
+    failure_probability: float
+    classification_threshold: float
+    input_status: Literal["nominal", "out_of_distribution", "physically_inconsistent"]
+    out_of_distribution: bool
+    warning_count: int = 0
+    shap_supported: bool = False
+    has_shap: bool = False
+    shap_generated_at: str | None = None
+    failure_modes_supported: bool = False
+    has_failure_modes: bool = False
+    failure_modes_generated_at: str | None = None
+
+
+class HistoryListResponse(BaseModel):
+    """Server-paginated chronological list of persistent prediction records."""
+
+    items: list[HistorySummaryItem]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class HistoryModelFilterOption(BaseModel):
+    """Model identity filter option derived from stored history records."""
+
+    model_id: str
+    model_name: str
+    model_version: str
+    is_baseline: bool
+
+
+class HistoryDatasetFilterOption(BaseModel):
+    """Dataset identity filter option derived from stored history records."""
+
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    is_baseline: bool
+
+
+class HistoryFilterOptionsResponse(BaseModel):
+    """Distinct historical model and dataset identities for filter controls."""
+
+    models: list[HistoryModelFilterOption]
+    datasets: list[HistoryDatasetFilterOption]
+
+
+class HistoryDetailResponse(BaseModel):
+    """Complete immutable snapshot of a saved prediction and optional analyses."""
+
+    prediction_id: str
+    created_at: str
+    updated_at: str
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    model_id: str
+    model_name: str
+    model_version: str
+    algorithm: str
+    is_baseline: bool
+    prediction_type: Literal["baseline_ai4i", "custom_binary"]
+    target_column: str
+    positive_label: str
+    negative_label: str
+    predicted_class: str
+    predicted_label: str
+    normal_probability: float
+    failure_probability: float
+    classification_threshold: float
+    input_status: Literal["nominal", "out_of_distribution", "physically_inconsistent"]
+    out_of_distribution: bool
+    inputs: dict[str, Any]
+    warnings: list[InputWarning] = Field(default_factory=list)
+    shap_supported: bool = False
+    has_shap: bool = False
+    shap_explanation: ExplainResponse | None = None
+    shap_generated_at: str | None = None
+    failure_modes_supported: bool = False
+    has_failure_modes: bool = False
+    failure_modes: FailureModesResponse | None = None
+    failure_modes_generated_at: str | None = None
+    model_is_currently_active: bool = False
+    model_artifact_available: bool = False
+
+
+class DeleteHistoryResponse(BaseModel):
+    """Confirmation returned after deleting a single prediction history record."""
+
+    deleted: bool
+    prediction_id: str
+    message: str

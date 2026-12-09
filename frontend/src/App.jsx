@@ -4,7 +4,7 @@ import {
   Activity, LayoutDashboard, Cpu, ChartNoAxesCombined,
   Sun, Moon, Menu, Factory,
   Gauge, CircleCheck, AlertTriangle,
-  Database, BrainCircuit, Wrench, Layers, FlaskConical, Info, Power
+  Database, BrainCircuit, Wrench, Layers, FlaskConical, Info, Power, History
 } from "lucide-react";
 
 import {
@@ -24,11 +24,14 @@ import {
 } from "./validation.js";
 import ShapExplanationPanel from "./components/ShapExplanationPanel.jsx";
 import FailureModePanel from "./components/FailureModePanel.jsx";
+import InputWarningsBanner from "./components/InputWarningsBanner.jsx";
 import CustomLabPage from "./pages/CustomLabPage.jsx";
+import HistoryPage from "./pages/HistoryPage.jsx";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Predictions", icon: Cpu },
+  { name: "Prediction History", icon: History },
   { name: "Custom Dataset Lab", icon: FlaskConical },
   { name: "Data Analytics", icon: ChartNoAxesCombined },
 ];
@@ -68,31 +71,6 @@ function DonutTooltip({ active, payload, totalRecords }) {
   );
 }
 
-function InputWarningsBanner({ warnings, inputStatus }) {
-  if (!Array.isArray(warnings) || warnings.length === 0) {
-    return null;
-  }
-
-  const heading =
-    inputStatus === "physically_inconsistent"
-      ? "Outside Expected Dataset Relationship (Physically Inconsistent Input):"
-      : "Out-of-Distribution Input Notice:";
-
-  return (
-    <div className="risk-advisory-panel" role="alert">
-      <AlertTriangle size={17} />
-      <div>
-        <strong>{heading}</strong>
-        {warnings.map((warning, idx) => (
-          <div key={`${warning.field}-${warning.code}-${idx}`}>
-            {warning.message}
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 function PredictionPage({ activeContext }) {
   const isBaseline = !activeContext || activeContext.is_baseline;
 
@@ -102,13 +80,16 @@ function PredictionPage({ activeContext }) {
       : buildInitialDynamicForm(activeContext.feature_schema)
   );
   const [result, setResult] = useState(null);
+  const [predictionId, setPredictionId] = useState(null);
   const [predictedPayload, setPredictedPayload] = useState(null);
   const [explanation, setExplanation] = useState(null);
   const [explainLoading, setExplainLoading] = useState(false);
   const [explainError, setExplainError] = useState("");
+  const [explainAttachWarning, setExplainAttachWarning] = useState("");
   const [failureModes, setFailureModes] = useState(null);
   const [failureModesLoading, setFailureModesLoading] = useState(false);
   const [failureModesError, setFailureModesError] = useState("");
+  const [failureModesAttachWarning, setFailureModesAttachWarning] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -122,22 +103,28 @@ function PredictionPage({ activeContext }) {
     // Clear prior prediction, SHAP explanation, and failure-mode results
     // immediately so stale outputs cannot remain visible for edited inputs.
     setResult(null);
+    setPredictionId(null);
     setPredictedPayload(null);
     setExplanation(null);
     setExplainError("");
+    setExplainAttachWarning("");
     setFailureModes(null);
     setFailureModesError("");
+    setFailureModesAttachWarning("");
   };
 
   const handlePredict = async (e) => {
     e.preventDefault();
     setError("");
     setResult(null);
+    setPredictionId(null);
     setPredictedPayload(null);
     setExplanation(null);
     setExplainError("");
+    setExplainAttachWarning("");
     setFailureModes(null);
     setFailureModesError("");
+    setFailureModesAttachWarning("");
 
     const validation = isBaseline
       ? validatePredictionForm(form)
@@ -168,6 +155,7 @@ function PredictionPage({ activeContext }) {
 
       const data = await response.json();
       setResult(data);
+      setPredictionId(data.prediction_id || null);
       setPredictedPayload(validation.payload);
     } catch (err) {
       if (err instanceof TypeError) {
@@ -192,9 +180,13 @@ function PredictionPage({ activeContext }) {
     }
     setExplainLoading(true);
     setExplainError("");
+    setExplainAttachWarning("");
 
     try {
-      const response = await fetch(`${API_BASE_URL}/explain`, {
+      const explainUrl = predictionId
+        ? `${API_BASE_URL}/explain?prediction_id=${encodeURIComponent(predictionId)}`
+        : `${API_BASE_URL}/explain`;
+      const response = await fetch(explainUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -212,6 +204,9 @@ function PredictionPage({ activeContext }) {
 
       const data = await response.json();
       setExplanation(data);
+      if (predictionId && data.history_attached === false && data.history_error) {
+        setExplainAttachWarning(data.history_error);
+      }
     } catch (err) {
       if (err instanceof TypeError) {
         setExplainError(
@@ -235,9 +230,13 @@ function PredictionPage({ activeContext }) {
     }
     setFailureModesLoading(true);
     setFailureModesError("");
+    setFailureModesAttachWarning("");
 
     try {
-      const response = await fetch(`${API_BASE_URL}/predict-failure-modes`, {
+      const fmUrl = predictionId
+        ? `${API_BASE_URL}/predict-failure-modes?prediction_id=${encodeURIComponent(predictionId)}`
+        : `${API_BASE_URL}/predict-failure-modes`;
+      const response = await fetch(fmUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -255,6 +254,9 @@ function PredictionPage({ activeContext }) {
 
       const data = await response.json();
       setFailureModes(data);
+      if (predictionId && data.history_attached === false && data.history_error) {
+        setFailureModesAttachWarning(data.history_error);
+      }
     } catch (err) {
       if (err instanceof TypeError) {
         setFailureModesError(
@@ -479,7 +481,24 @@ function PredictionPage({ activeContext }) {
                 {activeContext ? `${activeContext.model_name} (${activeContext.model_version})` : "Random Forest"}
               </strong>
             </span>
+            {result.history_saved && result.prediction_id && (
+              <span>
+                History Record: <strong>{result.prediction_id}</strong>
+              </span>
+            )}
           </div>
+
+          {result.history_saved === false && result.history_error && (
+            <div className="risk-advisory-panel" role="alert">
+              <AlertTriangle size={17} />
+              <div>
+                <strong>Prediction History Notice:</strong>
+                <div>
+                  Prediction completed, but failed to persist in Prediction History: {result.history_error}
+                </div>
+              </div>
+            </div>
+          )}
 
           <InputWarningsBanner
             warnings={result.warnings}
@@ -540,12 +559,26 @@ function PredictionPage({ activeContext }) {
             <div className="prediction-error">{explainError}</div>
           )}
 
+          {explainAttachWarning && (
+            <div className="risk-advisory-panel" role="alert">
+              <AlertTriangle size={17} />
+              <span>{explainAttachWarning}</span>
+            </div>
+          )}
+
           {explanation && (
             <ShapExplanationPanel explanation={explanation} />
           )}
 
           {failureModesError && (
             <div className="prediction-error">{failureModesError}</div>
+          )}
+
+          {failureModesAttachWarning && (
+            <div className="risk-advisory-panel" role="alert">
+              <AlertTriangle size={17} />
+              <span>{failureModesAttachWarning}</span>
+            </div>
           )}
 
           {failureModes && (
@@ -1464,9 +1497,11 @@ function App() {
               <p>
                 {activePage === "Overview"
                   ? "Monitor active dataset summary, class balance, and held-out model performance."
-                  : activePage === "Custom Dataset Lab"
-                    ? "Upload CSV datasets, validate target & features, train Random Forest models, and switch active models."
-                    : `Explore ${activePage.toLowerCase()} for the active predictive maintenance model.`}
+                  : activePage === "Prediction History"
+                    ? "Browse saved predictions, model/dataset snapshots, SHAP explanations, and failure-mode results."
+                    : activePage === "Custom Dataset Lab"
+                      ? "Upload CSV datasets, validate target & features, train Random Forest models, and switch active models."
+                      : `Explore ${activePage.toLowerCase()} for the active predictive maintenance model.`}
               </p>
             </div>
             <div className="date-label">
@@ -1696,6 +1731,11 @@ function App() {
           ) : activePage === "Predictions" ? (
             <PredictionPage
               key={activeContext ? `${activeContext.model_id}:${activeContext.is_baseline}` : "loading"}
+              activeContext={activeContext}
+            />
+          ) : activePage === "Prediction History" ? (
+            <HistoryPage
+              apiBaseUrl={API_BASE_URL}
               activeContext={activeContext}
             />
           ) : activePage === "Custom Dataset Lab" ? (
