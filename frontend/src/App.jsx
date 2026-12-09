@@ -1,10 +1,10 @@
 
 import { useState, useEffect } from "react";
 import {
-  Activity, LayoutDashboard, Cpu, ShieldAlert, ChartNoAxesCombined,
+  Activity, LayoutDashboard, Cpu, ChartNoAxesCombined,
   Sun, Moon, Menu, Factory,
-  Gauge, CircleCheck, AlertTriangle, Zap,
-  Database, BrainCircuit, Wrench, Layers, SlidersHorizontal
+  Gauge, CircleCheck, AlertTriangle,
+  Database, BrainCircuit, Wrench, Layers
 } from "lucide-react";
 
 import {
@@ -16,14 +16,11 @@ import "./App.css";
 import { validatePredictionForm, readApiErrorMessage } from "./validation.js";
 import ShapExplanationPanel from "./components/ShapExplanationPanel.jsx";
 import FailureModePanel from "./components/FailureModePanel.jsx";
-import ModelEvaluationPage from "./pages/ModelEvaluationPage.jsx";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
   { name: "Predictions", icon: Cpu },
-  { name: "Risk Assessment", icon: ShieldAlert },
   { name: "Data Analytics", icon: ChartNoAxesCombined },
-  { name: "Model Evaluation", icon: SlidersHorizontal },
 ];
 
 const dataset = [
@@ -40,6 +37,31 @@ const metrics = [
   { name: "PR-AUC", value: "75.43%" },
 ];
 
+
+function DonutTooltip({ active, payload, totalRecords }) {
+  if (!active || !Array.isArray(payload) || payload.length === 0) {
+    return null;
+  }
+
+  const item = payload[0];
+  const value = Number(item?.value ?? 0);
+  const pct = totalRecords > 0 ? ((value / totalRecords) * 100).toFixed(2) : "0.00";
+
+  return (
+    <div className="donut-tooltip">
+      <div className="donut-tooltip-label">
+        <span
+          className="donut-tooltip-dot"
+          style={{ background: item?.payload?.color || "var(--blue)" }}
+        />
+        <strong>{item?.name}</strong>
+      </div>
+      <div className="donut-tooltip-value">
+        {value.toLocaleString("en-IN")} records ({pct}%)
+      </div>
+    </div>
+  );
+}
 
 function InputWarningsBanner({ warnings, inputStatus }) {
   if (!Array.isArray(warnings) || warnings.length === 0) {
@@ -429,200 +451,6 @@ function PredictionPage() {
             <FailureModePanel data={failureModes} />
           )}
 
-        </div>
-      )}
-    </section>
-  );
-}
-
-function RiskAssessmentPage() {
-  const [form, setForm] = useState({
-    product_type: "M",
-    air_temp: 298.1,
-    process_temp: 308.6,
-    rotational_speed: 1500,
-    torque: 40,
-    tool_wear: 100,
-  });
-
-  const [result, setResult] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  const handleChange = (e) => {
-    const { name, value } = e.target;
-    setForm((prev) => ({ ...prev, [name]: value }));
-  };
-
-  const assessRisk = async (e) => {
-    e.preventDefault();
-    setError("");
-    setResult(null);
-
-    const { payload, error: validationError } = validatePredictionForm(form);
-    if (validationError) {
-      setError(validationError);
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const response = await fetch(`${API_BASE_URL}/predict`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (!response.ok) {
-        const message = await readApiErrorMessage(
-          response,
-          "Prediction request failed"
-        );
-        throw new Error(message);
-      }
-
-      setResult(await response.json());
-    } catch (err) {
-      if (err instanceof TypeError) {
-        setError("Could not connect to the prediction server. Check that FastAPI is running.");
-      } else {
-        setError(
-          err instanceof Error && err.message
-            ? err.message
-            : "Prediction request failed."
-        );
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <section className="panel prediction-panel">
-      <div className="panel-heading">
-        <div>
-          <h3>Equipment Risk Assessment</h3>
-          <p>Evaluate machine operating conditions using the Random Forest model</p>
-        </div>
-        <span className="panel-icon"><ShieldAlert size={20} /></span>
-      </div>
-
-      <form onSubmit={assessRisk}>
-        <div className="prediction-form-grid">
-          <label className="prediction-field">
-            Product Type
-            <select name="product_type" value={form.product_type} onChange={handleChange}>
-              <option value="L">Low (L)</option>
-              <option value="M">Medium (M)</option>
-              <option value="H">High (H)</option>
-            </select>
-          </label>
-
-          <label className="prediction-field">
-            Air Temperature (K)
-            <input type="number" step="0.1" name="air_temp" value={form.air_temp} onChange={handleChange} required />
-          </label>
-
-          <label className="prediction-field">
-            Process Temperature (K)
-            <input type="number" step="0.1" name="process_temp" value={form.process_temp} onChange={handleChange} required />
-          </label>
-
-          <label className="prediction-field">
-            Rotational Speed (RPM)
-            <input type="number" name="rotational_speed" value={form.rotational_speed} onChange={handleChange} required />
-          </label>
-
-          <label className="prediction-field">
-            Torque (Nm)
-            <input type="number" step="0.1" name="torque" value={form.torque} onChange={handleChange} required />
-          </label>
-
-          <label className="prediction-field">
-            Tool Wear (minutes)
-            <input type="number" name="tool_wear" value={form.tool_wear} onChange={handleChange} required />
-          </label>
-        </div>
-
-        <button className="prediction-button" type="submit" disabled={loading}>
-          {loading ? "Assessing Risk..." : "Assess Equipment Risk"}
-        </button>
-      </form>
-
-      {error && <div className="prediction-error">{error}</div>}
-
-      {result && (
-        <div className="prediction-result risk-result">
-          <div className="result-heading">
-            <div>
-              <h3>Risk Assessment Result</h3>
-              <p>Based on the model's prediction</p>
-            </div>
-            <span className="panel-icon"><ShieldAlert size={19} /></span>
-          </div>
-
-          <div className="risk-console-card">
-            <div className="risk-console-header">
-              <div className="risk-console-title">
-                <span>FAILURE PROBABILITY</span>
-                <div className="risk-primary-value">
-                  {result.failure_probability}%
-                </div>
-                <div className={`risk-status-text ${result.predicted_class === "Failure" || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
-                  {result.predicted_class === "Failure" ? (
-                    <>
-                      <AlertTriangle size={17} className="warning-icon" />
-                      <span>Potential Failure Detected</span>
-                    </>
-                  ) : result.input_status === "physically_inconsistent" ? (
-                    <>
-                      <AlertTriangle size={17} className="warning-icon" />
-                      <span>Outside Expected Dataset Relationship (Inconsistent Temperatures)</span>
-                    </>
-                  ) : result.input_status === "out_of_distribution" ? (
-                    <>
-                      <AlertTriangle size={17} className="warning-icon" />
-                      <span>Normal Model Output (Out-of-Distribution Input)</span>
-                    </>
-                  ) : (
-                    <>
-                      <CircleCheck size={17} className="success-icon" />
-                      <span>Normal Operating Condition</span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="risk-secondary-stat">
-                <span>NORMAL PROBABILITY</span>
-                <div className="risk-secondary-value">
-                  {result.normal_probability}%
-                </div>
-              </div>
-            </div>
-
-            <div className="risk-track">
-              <div
-                className="risk-fill failure"
-                style={{ width: `${result.failure_probability}%` }}
-              />
-            </div>
-          </div>
-
-          <div className="result-footer">
-            <span>Product Type: <strong>{result.product_type}</strong></span>
-            <span>Model: <strong>Random Forest</strong></span>
-          </div>
-
-          <div className="risk-advisory-panel">
-            <AlertTriangle size={17} />
-            <span>This is a model-based estimate, not a guarantee of actual equipment condition.</span>
-          </div>
-
-          <InputWarningsBanner
-            warnings={result.warnings}
-            inputStatus={result.input_status}
-          />
         </div>
       )}
     </section>
@@ -1195,7 +1023,7 @@ function DataAnalyticsPage() {
         <div className="analytics-table-section">
           <h4 className="analytics-table-heading">Complete Fleet Parameter Matrix</h4>
           <div className="analytics-table">
-            <div className="analytics-table-row parameter-header">
+            <div className="analytics-table-row analytics-table-header">
               <span>Operating Parameter</span>
               <span>Average</span>
               <span>Minimum</span>
@@ -1240,10 +1068,9 @@ function App() {
     <div className={`app-shell ${dark ? "dark" : "light"}`}>
       <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
         <div className="brand">
-          <div className="brand-icon"><Factory size={23} /></div>
+          <div className="brand-icon"><Factory size={22} /></div>
           <div>
-            <h2>MAINTAIN<span>IQ</span></h2>
-            <p>INTELLIGENT OPERATIONS</p>
+            <h2>Predictive Maintenance System</h2>
           </div>
         </div>
 
@@ -1267,15 +1094,6 @@ function App() {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="system-card">
-            <div className="system-heading">
-              <span className="status-dot" />
-              SYSTEM STATUS
-            </div>
-            <p>Frontend operational</p>
-            <span className="system-note">ML backend connected</span>
-          </div>
-
           <div className="sidebar-footer">
             <div className="footer-avatar"><Wrench size={15} /></div>
             <div>
@@ -1297,15 +1115,11 @@ function App() {
               <Menu size={20} />
             </button>
             <div className="breadcrumb">
-              Workspace <span>/</span> <strong>{activePage}</strong>
+              Predictive Maintenance System <span>/</span> <strong>{activePage}</strong>
             </div>
           </div>
 
           <div className="topbar-right">
-            <div className="environment-tag">
-              <span className="status-dot" />
-              DEVELOPMENT
-            </div>
             <button
               className="icon-button theme-button"
               onClick={() => setDark(!dark)}
@@ -1314,14 +1128,12 @@ function App() {
             >
               {dark ? <Sun size={19} /> : <Moon size={19} />}
             </button>
-            <div className="top-avatar"><Wrench size={15} /></div>
           </div>
         </header>
 
         <div className="page-content">
           <div className="page-heading">
             <div>
-              <div className="eyebrow">INDUSTRIAL INTELLIGENCE / 2026</div>
               <h1>{activePage}</h1>
               <p>
                 {activePage === "Overview"
@@ -1403,12 +1215,9 @@ function App() {
                           ))}
                         </Pie>
                         <Tooltip
-                          contentStyle={{
-                            background: dark ? "#1f2124" : "#FFFFFF",
-                            border: "1px solid var(--border)",
-                            borderRadius: "10px",
-                            color: "var(--text)"
-                          }}
+                          position={{ y: 4 }}
+                          wrapperStyle={{ zIndex: 30, pointerEvents: "none", outline: "none" }}
+                          content={<DonutTooltip totalRecords={10000} />}
                         />
                       </PieChart>
                     </ResponsiveContainer>
@@ -1503,50 +1312,15 @@ function App() {
                   The model missed 15 actual failures and generated 38 false alarms.
                 </div>
               </section>
-
-              <section className="panel information-panel">
-                <div className="panel-heading">
-                  <div>
-                    <h3>System Information</h3>
-                    <p>Project configuration and data source</p>
-                  </div>
-                  <Zap size={19} />
-                </div>
-
-                <div className="info-grid">
-                  <div><span>Dataset</span><strong>AI4I 2020 Predictive Maintenance</strong></div>
-                  <div><span>Algorithm</span><strong>Random Forest Classifier</strong></div>
-                  <div><span>Training records</span><strong>8,000</strong></div>
-                  <div><span>Test records</span><strong>2,000</strong></div>
-                  <div><span>Failure rate</span><strong>3.39%</strong></div>
-                  <div><span>Application status</span><strong className="success-text">Backend Connected</strong></div>
-                </div>
-              </section>
             </>
           ) : activePage === "Predictions" ? (
-              <PredictionPage />
-          ) : activePage === "Risk Assessment" ? (
-              <RiskAssessmentPage />
-          ) : activePage === "Data Analytics" ? (
-            <DataAnalyticsPage />
-          ) : activePage === "Model Evaluation" ? (
-            <ModelEvaluationPage apiBaseUrl={API_BASE_URL} />
+            <PredictionPage />
           ) : (
-            <section className="panel coming-soon">
-              <div className="coming-icon"><Cpu size={30} /></div>
-              <h2>{activePage}</h2>
-              <p>
-                This section is part of the dashboard shell.
-                We'll connect it to your actual Random Forest model and dataset
-                in the upcoming development stages.
-              </p>
-              <span className="coming-status">FRONTEND MODULE READY FOR DEVELOPMENT</span>
-            </section>
+            <DataAnalyticsPage />
           )}
 
           <footer className="page-footer">
-            <span>MAINTAINIQ · PREDICTIVE MAINTENANCE SYSTEM</span>
-            <span>DEVELOPMENT BUILD · 2026</span>
+            <span>Predictive Maintenance System</span>
           </footer>
         </div>
       </main>

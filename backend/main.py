@@ -1,5 +1,5 @@
 """
-FastAPI backend for AI-Based Predictive Maintenance (MAINTAINIQ).
+FastAPI backend for the Predictive Maintenance System.
 
 Serves the preserved Random Forest pipeline (models/rf_pipeline.joblib), cached
 AI4I 2020 dataset analytics, and structured evaluation metrics to the React
@@ -197,7 +197,7 @@ def create_app(
         yield
 
     application = FastAPI(
-        title="MAINTAINIQ Predictive Maintenance API",
+        title="Predictive Maintenance System API",
         version="1.1.0",
         description="FastAPI backend wrapping the trained Random Forest pipeline.",
         lifespan=lifespan,
