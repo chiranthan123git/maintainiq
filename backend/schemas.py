@@ -108,6 +108,11 @@ class HealthResponse(BaseModel):
     failure_modes_error: str | None = None
     scikit_learn_version: str | None = None
     shap_version: str | None = None
+    storage_ready: bool = False
+    database_ok: bool = False
+    storage_error: str | None = None
+    active_dataset_id: str | None = None
+    active_model_id: str | None = None
 
 
 class FailureModePrediction(BaseModel):
@@ -322,3 +327,234 @@ class EvaluationResponse(BaseModel):
     dataset: EvaluationDatasetMetadata
     models: dict[str, ModelEvaluationEntry]
     notes: dict[str, str]
+
+
+# ---------------------------------------------------------------------------
+# Stage 2A — Custom Dataset Lab, Training & Model Registry Schemas
+# ---------------------------------------------------------------------------
+
+
+def _reject_bool_int(value: Any) -> Any:
+    """Prevent Python/JSON booleans from silently coercing to integer fields."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean values are not valid for integer parameters.")
+    return value
+
+
+class ValidationIssue(BaseModel):
+    """Structured error, warning, or informational issue from inspection or validation."""
+
+    code: str
+    severity: Literal["error", "warning", "info"]
+    message: str
+    column: str | None = None
+
+
+class NumericColumnStats(BaseModel):
+    """Summary statistics for a numeric column (finite values only)."""
+
+    min: float | None = None
+    max: float | None = None
+    mean: float | None = None
+    median: float | None = None
+    std: float | None = None
+
+
+class CategoryCount(BaseModel):
+    """Top observed category frequency entry."""
+
+    value: str
+    count: int
+
+
+class ColumnProfile(BaseModel):
+    """Per-column structural and statistical profile from dataset inspection."""
+
+    name: str
+    inferred_dtype: str
+    kind: Literal["numeric", "categorical", "datetime", "other"]
+    missing_count: int
+    missing_pct: float
+    non_finite_count: int
+    unique_count: int
+    cardinality: int
+    numeric_stats: NumericColumnStats | None = None
+    top_categories: list[CategoryCount] | None = None
+    is_binary_candidate: bool
+    is_constant: bool
+    is_identifier_like: bool
+    exceeds_categorical_cardinality: bool
+    high_missing: bool
+    all_null: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DatasetInspectionPayload(BaseModel):
+    """Full dataset inspection profile (no OS filesystem paths)."""
+
+    record_count: int
+    column_count: int
+    duplicate_rows: int
+    columns: list[ColumnProfile]
+    target_candidates: list[str]
+    suggested_features: list[str]
+    dataset_warnings: list[ValidationIssue] = Field(default_factory=list)
+
+
+class TargetClassEntry(BaseModel):
+    """Observed class count and percentage for a target column."""
+
+    label: str
+    count: int
+    percentage: float
+
+
+class TargetDistributionSummary(BaseModel):
+    """Class distribution summary for a candidate binary target column."""
+
+    total_rows: int
+    usable_rows: int
+    missing_target_rows: int
+    class_count: int
+    is_binary: bool
+    minority_class: str | None = None
+    minority_count: int
+    classes: list[TargetClassEntry]
+
+
+class DatasetSummary(BaseModel):
+    """Summary metadata for a registered dataset (zero OS path fields)."""
+
+    dataset_id: str
+    name: str
+    original_filename: str
+    version: int
+    is_baseline: bool
+    storage_scope: Literal["baseline", "custom"]
+    file_size_bytes: int
+    sha256: str
+    row_count: int
+    column_count: int
+    duplicate_count: int
+    created_at: str
+
+
+class DatasetDetailResponse(DatasetSummary):
+    """Detailed dataset metadata including full column inspection."""
+
+    inspection: DatasetInspectionPayload
+
+
+class DatasetListResponse(BaseModel):
+    """List of registered datasets."""
+
+    datasets: list[DatasetSummary]
+    total: int
+
+
+class DatasetInspectionResponse(BaseModel):
+    """Dataset inspection payload with optional target class distribution."""
+
+    dataset_id: str
+    name: str
+    version: int
+    inspection: DatasetInspectionPayload
+    target_distribution: TargetDistributionSummary | None = None
+
+
+class ValidateSelectionRequest(BaseModel):
+    """Target and feature selection validation request."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    target_column: str
+    positive_label: str | None = None
+    selected_features: list[str]
+
+
+class ValidateSelectionResponse(BaseModel):
+    """Actionable target/feature validation result with leakage and cardinality checks."""
+
+    valid: bool
+    dataset_id: str
+    target_column: str
+    positive_label: str | None = None
+    negative_label: str | None = None
+    errors: list[ValidationIssue]
+    warnings: list[ValidationIssue]
+    target_distribution: TargetDistributionSummary | None = None
+    feature_schema: list[dict[str, Any]]
+    excluded_columns: list[dict[str, Any]]
+
+
+class TrainModelRequest(BaseModel):
+    """Synchronous custom Random Forest binary classification training request."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    dataset_id: str
+    target_column: str
+    positive_label: str | None = None
+    selected_features: list[str]
+    model_name: str | None = None
+    test_size: float = Field(default=0.20, ge=0.10, le=0.40)
+    n_estimators: int = Field(default=150, ge=10, le=300)
+    min_samples_leaf: int = Field(default=2, ge=1, le=20)
+    random_state: int = Field(default=42, ge=0, le=2147483647)
+    class_weight: Literal["balanced", "balanced_subsample"] = "balanced"
+
+    @field_validator("test_size", mode="before")
+    @classmethod
+    def validate_test_size(cls, value: Any) -> float:
+        return _validate_finite_numeric(value)
+
+    @field_validator("n_estimators", "min_samples_leaf", "random_state", mode="before")
+    @classmethod
+    def validate_int_hyperparams(cls, value: Any) -> Any:
+        return _reject_bool_int(value)
+
+
+class ModelSummary(BaseModel):
+    """Summary metadata for a registered model version (zero OS path fields)."""
+
+    model_id: str
+    dataset_id: str
+    name: str
+    version: str
+    version_num: int
+    is_baseline: bool
+    storage_scope: Literal["baseline", "custom"]
+    status: Literal["running", "completed", "failed"]
+    algorithm: str
+    target_column: str
+    positive_label: str
+    negative_label: str
+    shap_supported: bool
+    failure_modes_supported: bool
+    artifact_available: bool
+    created_at: str
+    completed_at: str | None = None
+
+
+class ModelDetailResponse(ModelSummary):
+    """Detailed model metadata, held-out metrics, split stats, and SHAP compatibility."""
+
+    feature_columns: list[str]
+    feature_schema: list[dict[str, Any]]
+    excluded_columns: list[dict[str, Any]]
+    hyperparameters: dict[str, Any]
+    shap_unsupported_reason: str | None = None
+    encoded_feature_count: int | None = None
+    has_shap_background: bool = False
+    metrics: dict[str, Any] | None = None
+    confusion_matrix: dict[str, Any] | None = None
+    split_metadata: dict[str, Any] | None = None
+    warnings: list[ValidationIssue] = Field(default_factory=list)
+    error_message: str | None = None
+
+
+class ModelListResponse(BaseModel):
+    """List of registered model versions."""
+
+    models: list[ModelSummary]
+    total: int

@@ -22,26 +22,69 @@ from typing import Any
 
 import joblib
 import sklearn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.database import (
+    ensure_storage_layout,
+    init_database,
+    resolve_storage_dir,
+    sanitize_error_message,
+    validate_safe_id,
+)
+from backend.dataset_service import (
+    DatasetNotFoundError,
+    DatasetUploadError,
+    ingest_and_register_csv,
+    inspect_target_distribution,
+    load_registered_dataset_dataframe,
+    read_bounded_upload_bytes,
+    to_dataset_detail_payload,
+    to_dataset_summary_payload,
+    validate_dataset_selection,
+    validate_upload_content_type,
+    validate_upload_filename,
+)
 from backend.failure_modes import FailureModeService
+from backend.registry import (
+    get_app_state,
+    get_dataset,
+    get_model,
+    list_datasets,
+    list_models,
+    seed_baseline_registry,
+)
 from backend.schemas import (
     AnalyticsResponse,
+    DatasetDetailResponse,
+    DatasetInspectionResponse,
+    DatasetListResponse,
     EvaluationResponse,
     ExplainResponse,
     FailureModesEvaluationResponse,
     FailureModesResponse,
     HealthResponse,
+    ModelDetailResponse,
+    ModelListResponse,
     PredictRequest,
     PredictResponse,
+    TrainModelRequest,
+    ValidateSelectionRequest,
+    ValidateSelectionResponse,
 )
 from backend.services import (
     compute_analytics,
     load_evaluation_summary,
     predict_observation,
+)
+from backend.training_service import (
+    TrainingExecutionError,
+    TrainingValidationError,
+    to_model_detail_payload,
+    to_model_summary_payload,
+    train_custom_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,8 +125,9 @@ def _initialize_app_state(
     csv_path: Path,
     eval_path: Path,
     failure_modes_dir: Path,
+    storage_dir: Path | None = None,
 ) -> None:
-    """Load ML pipeline, dataset analytics, and evaluation JSON once into app.state."""
+    """Load ML pipeline, dataset analytics, evaluation JSON, and Stage 2A storage into app.state."""
     app.state.model_path = str(model_path)
     app.state.csv_path = str(csv_path)
     app.state.eval_path = str(eval_path)
@@ -173,6 +217,45 @@ def _initialize_app_state(
         app.state.failure_modes_count = 0
         app.state.failure_modes_error = str(exc)
 
+    # 6. Persistent Stage 2A storage layout, SQLite database & baseline registry
+    resolved_storage_root: Path | None = None
+    try:
+        resolved_storage_root = resolve_storage_dir(storage_dir)
+        layout = ensure_storage_layout(resolved_storage_root)
+        db_path = layout["db_path"]
+        init_database(db_path)
+        seed_baseline_registry(
+            db_path,
+            csv_path=csv_path,
+            model_path=model_path,
+            eval_path=eval_path,
+        )
+        app_state_row = get_app_state(db_path)
+        app.state.storage_root = resolved_storage_root
+        app.state.db_path = db_path
+        app.state.storage_ready = True
+        app.state.database_ok = True
+        app.state.storage_error = None
+        app.state.active_dataset_id = (
+            app_state_row["active_dataset_id"] if app_state_row is not None else None
+        )
+        app.state.active_model_id = (
+            app_state_row["active_model_id"] if app_state_row is not None else None
+        )
+    except Exception as exc:
+        logger.exception("Failed to initialize Stage 2A persistent storage or SQLite registry")
+        app.state.storage_root = resolved_storage_root
+        app.state.db_path = None
+        app.state.storage_ready = False
+        app.state.database_ok = False
+        app.state.storage_error = sanitize_error_message(
+            exc,
+            storage_root=resolved_storage_root,
+            project_root=PROJECT_ROOT,
+        )
+        app.state.active_dataset_id = None
+        app.state.active_model_id = None
+
     app.state.initialized = True
 
 
@@ -182,6 +265,7 @@ def create_app(
     csv_path: Path = DEFAULT_CSV_PATH,
     eval_path: Path = DEFAULT_EVAL_PATH,
     failure_modes_dir: Path = DEFAULT_FAILURE_MODES_DIR,
+    storage_dir: Path | None = None,
 ) -> FastAPI:
     """Application factory supporting isolated path overrides in tests."""
 
@@ -193,6 +277,7 @@ def create_app(
             csv_path=csv_path,
             eval_path=eval_path,
             failure_modes_dir=failure_modes_dir,
+            storage_dir=storage_dir,
         )
         yield
 
@@ -219,7 +304,31 @@ def create_app(
                 csv_path=csv_path,
                 eval_path=eval_path,
                 failure_modes_dir=failure_modes_dir,
+                storage_dir=storage_dir,
             )
+
+    def _require_storage() -> tuple[Path, Path]:
+        _ensure_initialized()
+        storage_root = getattr(application.state, "storage_root", None)
+        db_path = getattr(application.state, "db_path", None)
+        if (
+            not getattr(application.state, "storage_ready", False)
+            or not getattr(application.state, "database_ok", False)
+            or storage_root is None
+            or db_path is None
+        ):
+            storage_err = getattr(application.state, "storage_error", None) or "Storage is not initialized."
+            raise HTTPException(
+                status_code=503,
+                detail=f"Persistent storage unavailable: {storage_err}",
+            )
+        return storage_root, db_path
+
+    def _validate_id_or_400(identifier: str, kind: str) -> str:
+        try:
+            return validate_safe_id(identifier, kind=kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -253,6 +362,11 @@ def create_app(
             failure_modes_error=application.state.failure_modes_error,
             scikit_learn_version=sklearn.__version__,
             shap_version=application.state.shap_version,
+            storage_ready=bool(getattr(application.state, "storage_ready", False)),
+            database_ok=bool(getattr(application.state, "database_ok", False)),
+            storage_error=getattr(application.state, "storage_error", None),
+            active_dataset_id=getattr(application.state, "active_dataset_id", None),
+            active_model_id=getattr(application.state, "active_model_id", None),
         )
         return JSONResponse(
             status_code=200 if model_loaded else 503,
@@ -369,6 +483,357 @@ def create_app(
                 detail=f"Model evaluation summary unavailable: {application.state.evaluation_error}",
             )
         return application.state.evaluation_cache
+
+    # -----------------------------------------------------------------------
+    # Stage 2A — Custom Dataset Lab, Training & Model Registry Endpoints
+    # -----------------------------------------------------------------------
+
+    @application.post(
+        "/custom-lab/upload",
+        status_code=201,
+        response_model=DatasetDetailResponse,
+    )
+    async def custom_lab_upload(
+        file: UploadFile = File(...),
+        dataset_name: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        """Upload, validate, inspect, and persist a custom CSV dataset."""
+        storage_root, db_path = _require_storage()
+        try:
+            validate_upload_filename(file.filename)
+            validate_upload_content_type(file.content_type)
+            raw_bytes = await read_bounded_upload_bytes(file)
+            record = ingest_and_register_csv(
+                db_path,
+                storage_root,
+                filename=file.filename,
+                content_type=file.content_type,
+                raw_bytes=raw_bytes,
+                dataset_name=dataset_name,
+            )
+            return to_dataset_detail_payload(record)
+        except DatasetUploadError as exc:
+            safe_detail = sanitize_error_message(
+                exc.detail,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=safe_detail) from exc
+        except ValueError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=400, detail=safe_detail) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error during custom CSV upload")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/custom-lab/datasets", response_model=DatasetListResponse)
+    async def custom_lab_list_datasets() -> dict[str, Any]:
+        """List all registered datasets (baseline and custom)."""
+        storage_root, db_path = _require_storage()
+        try:
+            rows = list_datasets(db_path)
+            datasets = [to_dataset_summary_payload(row) for row in rows]
+            return {"datasets": datasets, "total": len(datasets)}
+        except Exception as exc:
+            logger.exception("Failed to list registered datasets")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get(
+        "/custom-lab/datasets/{dataset_id}",
+        response_model=DatasetDetailResponse,
+    )
+    async def custom_lab_get_dataset(dataset_id: str) -> dict[str, Any]:
+        """Retrieve metadata and stored inspection profile for a registered dataset."""
+        storage_root, db_path = _require_storage()
+        safe_dataset_id = _validate_id_or_400(dataset_id, "dataset_id")
+        try:
+            record = get_dataset(db_path, safe_dataset_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Dataset '{safe_dataset_id}' was not found.",
+                )
+            return to_dataset_detail_payload(record)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to retrieve dataset %s", safe_dataset_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get(
+        "/custom-lab/datasets/{dataset_id}/inspect",
+        response_model=DatasetInspectionResponse,
+    )
+    async def custom_lab_inspect_dataset(
+        dataset_id: str,
+        target_column: str | None = None,
+    ) -> dict[str, Any]:
+        """Return dataset column inspection and optional target class distribution."""
+        storage_root, db_path = _require_storage()
+        safe_dataset_id = _validate_id_or_400(dataset_id, "dataset_id")
+        try:
+            if target_column is None:
+                record = get_dataset(db_path, safe_dataset_id)
+                if record is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Dataset '{safe_dataset_id}' was not found.",
+                    )
+                detail = to_dataset_detail_payload(record)
+                target_distribution = None
+            else:
+                record, df = load_registered_dataset_dataframe(
+                    db_path,
+                    storage_root,
+                    safe_dataset_id,
+                    project_root=PROJECT_ROOT,
+                )
+                target_distribution = inspect_target_distribution(df, target_column)
+                detail = to_dataset_detail_payload(record)
+
+            return {
+                "dataset_id": detail["dataset_id"],
+                "name": detail["name"],
+                "version": detail["version"],
+                "inspection": detail["inspection"],
+                "target_distribution": target_distribution,
+            }
+        except HTTPException:
+            raise
+        except DatasetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DatasetUploadError as exc:
+            safe_detail = sanitize_error_message(
+                exc.detail,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=safe_detail) from exc
+        except Exception as exc:
+            logger.exception("Failed to inspect dataset %s", safe_dataset_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.post(
+        "/custom-lab/datasets/{dataset_id}/validate",
+        response_model=ValidateSelectionResponse,
+    )
+    async def custom_lab_validate_selection(
+        dataset_id: str,
+        request: ValidateSelectionRequest,
+    ) -> dict[str, Any]:
+        """Validate target column, feature selections, and leakage guards."""
+        storage_root, db_path = _require_storage()
+        safe_dataset_id = _validate_id_or_400(dataset_id, "dataset_id")
+        try:
+            _, df = load_registered_dataset_dataframe(
+                db_path,
+                storage_root,
+                safe_dataset_id,
+                project_root=PROJECT_ROOT,
+            )
+            result = validate_dataset_selection(
+                df,
+                target_column=request.target_column,
+                selected_features=request.selected_features,
+                positive_label=request.positive_label,
+            )
+            return {
+                **result,
+                "dataset_id": safe_dataset_id,
+            }
+        except HTTPException:
+            raise
+        except DatasetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DatasetUploadError as exc:
+            safe_detail = sanitize_error_message(
+                exc.detail,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=safe_detail) from exc
+        except Exception as exc:
+            logger.exception("Failed to validate selection for dataset %s", safe_dataset_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.post(
+        "/custom-lab/train",
+        status_code=201,
+        response_model=ModelDetailResponse,
+    )
+    async def custom_lab_train(request: TrainModelRequest) -> dict[str, Any]:
+        """Train and register a custom supervised binary Random Forest classifier."""
+        storage_root, db_path = _require_storage()
+        safe_dataset_id = _validate_id_or_400(request.dataset_id, "dataset_id")
+        try:
+            record = train_custom_model(
+                db_path,
+                storage_root,
+                project_root=PROJECT_ROOT,
+                dataset_id=safe_dataset_id,
+                target_column=request.target_column,
+                selected_features=request.selected_features,
+                positive_label=request.positive_label,
+                model_name=request.model_name,
+                test_size=request.test_size,
+                n_estimators=request.n_estimators,
+                min_samples_leaf=request.min_samples_leaf,
+                random_state=request.random_state,
+                class_weight=request.class_weight,
+            )
+            return to_model_detail_payload(
+                record,
+                storage_root,
+                project_root=PROJECT_ROOT,
+            )
+        except HTTPException:
+            raise
+        except DatasetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DatasetUploadError as exc:
+            safe_detail = sanitize_error_message(
+                exc.detail,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=safe_detail) from exc
+        except TrainingValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=_sanitize_for_json(exc.detail),
+            ) from exc
+        except TrainingExecutionError as exc:
+            safe_msg = sanitize_error_message(
+                exc.message,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={"message": safe_msg, "model_id": exc.model_id},
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error during custom model training")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/custom-lab/models", response_model=ModelListResponse)
+    async def custom_lab_list_models(dataset_id: str | None = None) -> dict[str, Any]:
+        """List registered models, optionally filtered by dataset_id."""
+        storage_root, db_path = _require_storage()
+        safe_dataset_id: str | None = None
+        if dataset_id is not None:
+            safe_dataset_id = _validate_id_or_400(dataset_id, "dataset_id")
+        try:
+            rows = list_models(db_path, dataset_id=safe_dataset_id)
+            models = [
+                to_model_summary_payload(
+                    row,
+                    storage_root,
+                    project_root=PROJECT_ROOT,
+                )
+                for row in rows
+            ]
+            return {"models": models, "total": len(models)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to list registered models")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/custom-lab/models/{model_id}", response_model=ModelDetailResponse)
+    async def custom_lab_get_model(model_id: str) -> dict[str, Any]:
+        """Retrieve metadata, metrics, and artifact readiness for a registered model."""
+        storage_root, db_path = _require_storage()
+        safe_model_id = _validate_id_or_400(model_id, "model_id")
+        try:
+            record = get_model(db_path, safe_model_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Model '{safe_model_id}' was not found.",
+                )
+            return to_model_detail_payload(
+                record,
+                storage_root,
+                project_root=PROJECT_ROOT,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to retrieve model %s", safe_model_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/custom-lab/training/{model_id}", response_model=ModelDetailResponse)
+    async def custom_lab_get_training_status(model_id: str) -> dict[str, Any]:
+        """Retrieve training status, warnings, and evaluation results by model_id."""
+        storage_root, db_path = _require_storage()
+        safe_model_id = _validate_id_or_400(model_id, "model_id")
+        try:
+            record = get_model(db_path, safe_model_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Model '{safe_model_id}' was not found.",
+                )
+            return to_model_detail_payload(
+                record,
+                storage_root,
+                project_root=PROJECT_ROOT,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to retrieve training status for model %s", safe_model_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
 
     return application
 
