@@ -814,3 +814,106 @@ class DeleteHistoryResponse(BaseModel):
     deleted: bool
     prediction_id: str
     message: str
+
+
+class GenerateAnalyticsRequest(BaseModel):
+    """Request options for on-demand active dataset analytics."""
+
+    force_refresh: bool = False
+
+
+class AnalyticsClassItem(BaseModel):
+    key: Literal["negative", "positive"]
+    label: str
+    count: int
+    percentage: float
+    color: str
+
+
+class AnalyticsCategoryItem(BaseModel):
+    value: str
+    label: str
+    total: int
+    normal_count: int
+    failure_count: int
+    failure_rate: float
+
+
+class AnalyticsCategoricalBreakdown(BaseModel):
+    feature: str
+    display_name: str
+    category_count: int
+    categories: list[AnalyticsCategoryItem]
+
+
+class AnalyticsHistogramBin(BaseModel):
+    range: str
+    min_edge: float | None = None
+    max_edge: float | None = None
+    count: int
+    normal_count: int
+    failure_count: int
+    percentage: float
+
+
+class AnalyticsNumericFeature(BaseModel):
+    feature: str
+    display_name: str
+    unit: str
+    count: int
+    missing_count: int
+    minimum: float | None = None
+    maximum: float | None = None
+    average: float | None = None
+    median: float | None = None
+    std: float | None = None
+    normal_count: int
+    normal_average: float | None = None
+    normal_median: float | None = None
+    failure_count: int
+    failure_average: float | None = None
+    failure_median: float | None = None
+    mean_difference: float | None = None
+    target_correlation: float | None = None
+    bins: list[AnalyticsHistogramBin]
+
+
+class AnalyticsFailureModeItem(BaseModel):
+    code: str
+    name: str
+    count: int
+    share_of_events: float
+    share_of_failures: float
+
+
+class GeneratedAnalyticsResponse(BaseModel):
+    """On-demand analytics computed dynamically from the active model's dataset."""
+
+    dataset_id: str
+    dataset_name: str
+    dataset_version: int
+    dataset_sha256: str
+    model_id: str
+    model_name: str
+    model_version: str
+    is_baseline: bool
+    algorithm: str
+    target_column: str
+    positive_label: str
+    negative_label: str
+    computed_at: str
+    cached: bool = False
+    total_records: int
+    usable_records: int
+    dropped_target_rows: int
+    duplicate_rows: int
+    normal_records: int
+    failure_records: int
+    normal_percentage: float
+    failure_percentage: float
+    class_distribution: list[AnalyticsClassItem]
+    categorical_breakdowns: list[AnalyticsCategoricalBreakdown]
+    numeric_features: list[AnalyticsNumericFeature]
+    failure_modes: list[AnalyticsFailureModeItem] | None = None
+    total_mode_events: int | None = None
+    insights: list[str]

@@ -23,12 +23,17 @@ from typing import Any, Literal
 
 import joblib
 import sklearn
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
+from backend.analytics_service import (
+    AnalyticsValidationError,
+    generate_active_dataset_analytics,
+    resolve_active_analytics_source,
+)
 from backend.custom_inference import (
     BASELINE_AI4I_FEATURE_MAP,
     FAILURE_MODES_UNSUPPORTED_REASON,
@@ -101,6 +106,8 @@ from backend.schemas import (
     ExplainResponse,
     FailureModesEvaluationResponse,
     FailureModesResponse,
+    GenerateAnalyticsRequest,
+    GeneratedAnalyticsResponse,
     HealthResponse,
     HistoryDetailResponse,
     HistoryFilterOptionsResponse,
@@ -260,6 +267,7 @@ def _initialize_app_state(
     app.state.model_path = str(model_path)
     app.state.csv_path = str(csv_path)
     app.state.eval_path = str(eval_path)
+    app.state.generated_analytics_cache = {}
 
     # 1. Preserved Random Forest pipeline
     try:
@@ -1148,6 +1156,88 @@ def create_app(
                 detail=f"Dataset analytics unavailable: {application.state.analytics_error}",
             )
         return application.state.analytics_cache
+
+    @application.post("/analytics/generate", response_model=GeneratedAnalyticsResponse)
+    async def analytics_generate(
+        request: GenerateAnalyticsRequest = Body(default_factory=GenerateAnalyticsRequest),
+    ) -> dict[str, Any]:
+        """Compute active dataset analytics on demand, cached by (dataset_id, model_id, sha256)."""
+        storage_root, _db_path = _require_storage()
+        force_refresh = bool(request.force_refresh)
+        model_rec = getattr(application.state, "active_model_record", None)
+        dataset_rec = getattr(application.state, "active_dataset_record", None)
+        if model_rec is None or dataset_rec is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    getattr(application.state, "active_model_error", None)
+                    or getattr(application.state, "model_error", None)
+                    or "No active dataset/model context is loaded."
+                ),
+            )
+
+        csv_override = Path(getattr(application.state, "csv_path", DEFAULT_CSV_PATH))
+        try:
+            resolved_csv, live_sha256 = resolve_active_analytics_source(
+                dataset_record=dataset_rec,
+                storage_root=storage_root,
+                csv_path=csv_override,
+            )
+        except FileNotFoundError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=404, detail=safe_detail) from exc
+        except ValueError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=400, detail=safe_detail) from exc
+
+        cache: dict[tuple[str, str, str], dict[str, Any]] = getattr(
+            application.state, "generated_analytics_cache", {}
+        )
+        cache_key = (
+            str(dataset_rec["dataset_id"]),
+            str(model_rec["model_id"]),
+            live_sha256,
+        )
+        if not force_refresh and cache_key in cache:
+            return {**cache[cache_key], "cached": True}
+
+        try:
+            payload = generate_active_dataset_analytics(
+                dataset_record=dataset_rec,
+                model_record=model_rec,
+                resolved_csv_path=resolved_csv,
+                live_sha256=live_sha256,
+            )
+        except AnalyticsValidationError as exc:
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=safe_detail) from exc
+        except Exception as exc:
+            logger.exception("On-demand analytics generation failed")
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+        if len(cache) >= 16:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+        cache[cache_key] = payload
+        application.state.generated_analytics_cache = cache
+        return {**payload, "cached": False}
 
     @application.get("/evaluation", response_model=EvaluationResponse)
     async def evaluation() -> dict[str, Any]:
