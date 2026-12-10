@@ -4,7 +4,7 @@ import {
   Activity, LayoutDashboard, Cpu, ChartNoAxesCombined,
   Sun, Moon, Menu, Factory,
   Gauge, CircleCheck, AlertTriangle,
-  Database, BrainCircuit, Wrench, Layers, FlaskConical, Info, Power, History
+  Database, BrainCircuit, Wrench, Layers, FlaskConical, Info, Power, History, FileDown
 } from "lucide-react";
 
 import {
@@ -27,6 +27,7 @@ import FailureModePanel from "./components/FailureModePanel.jsx";
 import InputWarningsBanner from "./components/InputWarningsBanner.jsx";
 import CustomLabPage from "./pages/CustomLabPage.jsx";
 import HistoryPage from "./pages/HistoryPage.jsx";
+import { downloadPredictionReport } from "./reportDownload.js";
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 const navigation = [
   { name: "Overview", icon: LayoutDashboard },
@@ -92,6 +93,8 @@ function PredictionPage({ activeContext }) {
   const [failureModesAttachWarning, setFailureModesAttachWarning] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState("");
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -111,6 +114,7 @@ function PredictionPage({ activeContext }) {
     setFailureModes(null);
     setFailureModesError("");
     setFailureModesAttachWarning("");
+    setPdfError("");
   };
 
   const handlePredict = async (e) => {
@@ -125,6 +129,7 @@ function PredictionPage({ activeContext }) {
     setFailureModes(null);
     setFailureModesError("");
     setFailureModesAttachWarning("");
+    setPdfError("");
 
     const validation = isBaseline
       ? validatePredictionForm(form)
@@ -271,6 +276,31 @@ function PredictionPage({ activeContext }) {
       }
     } finally {
       setFailureModesLoading(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!result?.history_saved || !predictionId || pdfLoading) {
+      return;
+    }
+    setPdfLoading(true);
+    setPdfError("");
+    try {
+      await downloadPredictionReport(API_BASE_URL, predictionId);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        setPdfError(
+          "Unable to reach the report endpoint. Make sure FastAPI is running on port 8000."
+        );
+      } else {
+        setPdfError(
+          err instanceof Error && err.message
+            ? err.message
+            : "PDF report download failed."
+        );
+      }
+    } finally {
+      setPdfLoading(false);
     }
   };
 
@@ -535,7 +565,35 @@ function PredictionPage({ activeContext }) {
                   ? "Refresh Failure Modes"
                   : "Analyze Failure Modes"}
             </button>
+
+            <button
+              type="button"
+              className="explain-button explain-button--pdf"
+              onClick={handleDownloadPdf}
+              disabled={pdfLoading || !result.history_saved || !predictionId}
+              title={
+                !result.history_saved || !predictionId
+                  ? "PDF generation requires this prediction to be saved in Prediction History"
+                  : "Download technical PDF report for this prediction and its attached analyses"
+              }
+            >
+              <FileDown size={16} />
+              {pdfLoading ? "Generating PDF..." : "Download PDF Report"}
+            </button>
           </div>
+
+          {(!result.history_saved || !predictionId) && (
+            <div className="capability-disabled-note" role="note">
+              <Info size={15} />
+              <span>
+                <strong>PDF Report Disabled:</strong> Report generation requires a persisted record in Prediction History so report metrics remain verified.
+              </span>
+            </div>
+          )}
+
+          {pdfError && (
+            <div className="prediction-error">{pdfError}</div>
+          )}
 
           {!shapAllowed && activeContext?.shap_unsupported_reason && (
             <div className="capability-disabled-note" role="note">

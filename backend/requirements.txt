@@ -7,3 +7,4 @@ pandas>=2.0
 numpy>=1.24
 pydantic>=2.0
 python-multipart
+reportlab==5.0.1

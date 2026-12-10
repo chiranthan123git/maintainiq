@@ -1653,6 +1653,7 @@
 .explain-action-bar {
   margin-top: 18px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
@@ -1682,6 +1683,17 @@
 .explain-button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.explain-button--pdf {
+  border-color: rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--green);
+}
+
+.explain-button--pdf:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: var(--green);
 }
 
 .shap-section {
@@ -2882,6 +2894,13 @@
   flex-direction: column;
   gap: 18px;
   margin-top: 18px;
+}
+
+.history-detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .history-delete-btn {

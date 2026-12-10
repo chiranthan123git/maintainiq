@@ -26,7 +26,7 @@ import sklearn
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from backend.custom_inference import (
@@ -73,6 +73,7 @@ from backend.dataset_service import (
     validate_upload_filename,
 )
 from backend.failure_modes import FailureModeService
+from backend.report_service import generate_prediction_report_pdf
 from backend.registry import (
     BASELINE_DATASET_ID,
     BASELINE_MODEL_ID,
@@ -481,6 +482,7 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Content-Disposition", "X-Report-ID"],
     )
 
     def _ensure_initialized() -> None:
@@ -1246,6 +1248,49 @@ def create_app(
                 project_root=PROJECT_ROOT,
             )
             raise HTTPException(status_code=500, detail=safe_detail) from exc
+
+    @application.get("/history/{prediction_id}/report")
+    async def history_download_report(prediction_id: str) -> Response:
+        """Generate and stream an in-memory PDF report from a saved prediction snapshot."""
+        storage_root, db_path = _require_storage()
+        safe_prediction_id = _validate_id_or_400(prediction_id, "prediction_id")
+        try:
+            detail = get_history_detail(
+                db_path,
+                storage_root,
+                prediction_id=safe_prediction_id,
+                active_model_id=getattr(application.state, "active_model_id", None),
+                baseline_model_loaded=bool(getattr(application.state, "model_loaded", False)),
+            )
+            if detail is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Prediction record '{safe_prediction_id}' was not found.",
+                )
+            report_id, pdf_bytes = generate_prediction_report_pdf(detail)
+            filename = f"prediction_report_{safe_prediction_id}.pdf"
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "X-Report-ID": report_id,
+                    "Cache-Control": "no-store",
+                },
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to generate PDF report for %s", safe_prediction_id)
+            safe_detail = sanitize_error_message(
+                exc,
+                storage_root=storage_root,
+                project_root=PROJECT_ROOT,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"PDF report generation failed: {safe_detail}",
+            ) from exc
 
     @application.delete("/history/{prediction_id}", response_model=DeleteHistoryResponse)
     async def history_delete(prediction_id: str) -> dict[str, Any]:

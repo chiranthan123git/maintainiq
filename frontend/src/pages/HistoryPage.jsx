@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleCheck,
   Clock,
+  FileDown,
   Info,
   Layers,
   Search,
@@ -16,6 +17,7 @@ import {
 import FailureModePanel from "../components/FailureModePanel.jsx";
 import InputWarningsBanner from "../components/InputWarningsBanner.jsx";
 import ShapExplanationPanel from "../components/ShapExplanationPanel.jsx";
+import { downloadPredictionReport } from "../reportDownload.js";
 import { formatCleanNumber, readApiErrorMessage } from "../validation.js";
 
 const PAGE_SIZE = 15;
@@ -70,6 +72,8 @@ export default function HistoryPage({ apiBaseUrl, activeContext }) {
   const [attachShapLoading, setAttachShapLoading] = useState(false);
   const [attachFmLoading, setAttachFmLoading] = useState(false);
   const [attachError, setAttachError] = useState("");
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfError, setPdfError] = useState("");
 
   const requestFilters = useCallback(async () => {
     const resp = await fetch(`${apiBaseUrl}/history/filters`);
@@ -213,6 +217,7 @@ export default function HistoryPage({ apiBaseUrl, activeContext }) {
     setConfirmDeleteId("");
     setDeleteError("");
     setAttachError("");
+    setPdfError("");
     setDetailError("");
     setDetailLoading(true);
     setSelectedId(predictionId);
@@ -287,6 +292,25 @@ export default function HistoryPage({ apiBaseUrl, activeContext }) {
       );
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleDownloadDetailPdf = async () => {
+    if (!detail?.prediction_id || pdfLoading) return;
+    setPdfLoading(true);
+    setPdfError("");
+    try {
+      await downloadPredictionReport(apiBaseUrl, detail.prediction_id);
+    } catch (err) {
+      setPdfError(
+        err instanceof TypeError
+          ? "Unable to reach the backend server during PDF generation."
+          : err instanceof Error && err.message
+            ? err.message
+            : "PDF report download failed."
+      );
+    } finally {
+      setPdfLoading(false);
     }
   };
 
@@ -568,20 +592,42 @@ export default function HistoryPage({ apiBaseUrl, activeContext }) {
               </p>
             </div>
 
-            {detail && confirmDeleteId !== detail.prediction_id && (
-              <button
-                type="button"
-                className="history-delete-btn"
-                onClick={() => {
-                  setDeleteError("");
-                  setConfirmDeleteId(detail.prediction_id);
-                }}
-              >
-                <Trash2 size={15} />
-                Delete Record
-              </button>
+            {detail && (
+              <div className="history-detail-actions">
+                <button
+                  type="button"
+                  className="explain-button explain-button--pdf"
+                  onClick={handleDownloadDetailPdf}
+                  disabled={pdfLoading || deleting}
+                  title="Download technical PDF report using saved historical values"
+                >
+                  <FileDown size={15} />
+                  {pdfLoading ? "Generating PDF..." : "Download PDF Report"}
+                </button>
+
+                {confirmDeleteId !== detail.prediction_id && (
+                  <button
+                    type="button"
+                    className="history-delete-btn"
+                    onClick={() => {
+                      setDeleteError("");
+                      setConfirmDeleteId(detail.prediction_id);
+                    }}
+                    disabled={pdfLoading}
+                  >
+                    <Trash2 size={15} />
+                    Delete Record
+                  </button>
+                )}
+              </div>
             )}
           </div>
+
+          {pdfError && (
+            <div className="prediction-error" style={{ marginTop: 12 }}>
+              {pdfError}
+            </div>
+          )}
 
           {detail && confirmDeleteId === detail.prediction_id && (
             <div className="history-confirm-delete" role="alert">
