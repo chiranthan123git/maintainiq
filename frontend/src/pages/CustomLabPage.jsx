@@ -4,9 +4,9 @@ import {
   AlertTriangle,
   BrainCircuit,
   CheckCircle2,
+  ChevronRight,
   Database,
   FlaskConical,
-  Info,
   Power,
   RefreshCw,
   Upload,
@@ -20,6 +20,13 @@ function formatBytes(bytes) {
   if (num < 1024) return `${num} B`;
   if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
   return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatInsightsReason(reason) {
+  if (!reason) return "";
+  return String(reason)
+    .replace(/\bSHAP explainability\b/gi, "Diagnostic Insights")
+    .replace(/\bSHAP\b/g, "Diagnostic Insights");
 }
 
 function summarizeColumnDomain(col) {
@@ -102,6 +109,7 @@ export default function CustomLabPage({
     randomState: "42",
   });
   const [trainLoading, setTrainLoading] = useState(false);
+  const [showAdvancedParams, setShowAdvancedParams] = useState(false);
   const [trainError, setTrainError] = useState("");
   const [trainIssues, setTrainIssues] = useState([]);
   const [inspectedModel, setInspectedModel] = useState(null);
@@ -463,17 +471,10 @@ export default function CustomLabPage({
             </span>
             {activeContext && (
               <span className="lab-version-tag">
-                {activeContext.dataset_name} (v{activeContext.dataset_version}) · {activeContext.model_name} ({activeContext.model_version})
+                {activeContext.dataset_name} (v{activeContext.dataset_version}) · {activeContext.model_name} ({activeContext.model_version}) · Target: {activeContext.target_column}
               </span>
             )}
           </div>
-          <p className="lab-active-sub">
-            {activeContext
-              ? `Target: ${activeContext.target_column} (${activeContext.positive_label} vs ${activeContext.negative_label}) · SHAP: ${
-                  activeContext.shap_supported ? "Supported" : "Unavailable"
-                } · Failure Modes: ${activeContext.failure_modes_supported ? "AI4I Baseline Enabled" : "AI4I Baseline Only"}`
-              : "Connecting to active model registry..."}
-          </p>
         </div>
 
         <div className="lab-active-actions">
@@ -513,7 +514,7 @@ export default function CustomLabPage({
           <div className="panel-heading">
             <div>
               <h3>1. Upload CSV Dataset</h3>
-              <p>Supervised binary classification · Max 10 MB · 100–50,000 rows</p>
+              <p>Binary classification · Max 10 MB · 100–50,000 rows · ≤20 categories per column</p>
             </div>
             <span className="panel-icon"><Upload size={18} /></span>
           </div>
@@ -542,13 +543,6 @@ export default function CustomLabPage({
               />
             </label>
 
-            <div className="lab-upload-meta">
-              <Info size={15} />
-              <span>
-                Categorical features are capped at 20 unique values. Original AI4I 2020 artifacts remain preserved separately.
-              </span>
-            </div>
-
             <button className="prediction-button" type="submit" disabled={uploadLoading}>
               {uploadLoading ? "Uploading & Inspecting..." : "Upload & Inspect CSV"}
             </button>
@@ -561,7 +555,7 @@ export default function CustomLabPage({
           <div className="panel-heading">
             <div>
               <h3>Registered Datasets</h3>
-              <p>Select a previously uploaded dataset to inspect or train another version</p>
+              <p>Select a dataset to inspect or train a new version</p>
             </div>
             <span className="panel-icon"><Database size={18} /></span>
           </div>
@@ -631,8 +625,7 @@ export default function CustomLabPage({
                 <tr>
                   <th>Column</th>
                   <th>Type</th>
-                  <th>Missing</th>
-                  <th>Non-Finite</th>
+                  <th>Missing / Issues</th>
                   <th>Unique</th>
                   <th>Observed Summary</th>
                   <th>Flags</th>
@@ -643,8 +636,10 @@ export default function CustomLabPage({
                   <tr key={col.name}>
                     <td><strong>{col.name}</strong></td>
                     <td>{col.kind}</td>
-                    <td>{col.missing_count} ({col.missing_pct}%)</td>
-                    <td>{col.non_finite_count}</td>
+                    <td>
+                      {col.missing_count} ({col.missing_pct}%)
+                      {col.non_finite_count > 0 ? ` · ${col.non_finite_count} non-finite` : ""}
+                    </td>
                     <td>{col.unique_count}</td>
                     <td className="lab-muted-cell">{summarizeColumnDomain(col)}</td>
                     <td>
@@ -729,7 +724,7 @@ export default function CustomLabPage({
               <div className="lab-features-header">
                 <div>
                   <strong>Input Features ({selectedFeatures.length} selected)</strong>
-                  <span>Target columns, identifiers, and constant features should remain excluded to prevent leakage.</span>
+                  <span>Exclude targets, identifiers, and constant columns to prevent leakage.</span>
                 </div>
                 <div className="lab-feature-actions">
                   <button
@@ -787,57 +782,79 @@ export default function CustomLabPage({
               </div>
             </div>
 
-            <div className="prediction-form-grid">
-              <label className="prediction-field">
-                Test Split Ratio (0.10–0.40)
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0.10"
-                  max="0.40"
-                  value={trainForm.testSize}
-                  onChange={(e) => setTrainForm((p) => ({ ...p, testSize: e.target.value }))}
-                />
-              </label>
-              <label className="prediction-field">
-                Trees (10–300)
-                <input
-                  type="number"
-                  min="10"
-                  max="300"
-                  value={trainForm.nEstimators}
-                  onChange={(e) => setTrainForm((p) => ({ ...p, nEstimators: e.target.value }))}
-                />
-              </label>
-              <label className="prediction-field">
-                Min Samples Leaf (1–20)
-                <input
-                  type="number"
-                  min="1"
-                  max="20"
-                  value={trainForm.minSamplesLeaf}
-                  onChange={(e) => setTrainForm((p) => ({ ...p, minSamplesLeaf: e.target.value }))}
-                />
-              </label>
-              <label className="prediction-field">
-                Class Weight
-                <select
-                  value={trainForm.classWeight}
-                  onChange={(e) => setTrainForm((p) => ({ ...p, classWeight: e.target.value }))}
-                >
-                  <option value="balanced">balanced</option>
-                  <option value="balanced_subsample">balanced_subsample</option>
-                </select>
-              </label>
-              <label className="prediction-field">
-                Random Seed
-                <input
-                  type="number"
-                  min="0"
-                  value={trainForm.randomState}
-                  onChange={(e) => setTrainForm((p) => ({ ...p, randomState: e.target.value }))}
-                />
-              </label>
+            <div className="lab-advanced-section">
+              <button
+                type="button"
+                className="lab-advanced-toggle"
+                aria-expanded={showAdvancedParams}
+                onClick={() => setShowAdvancedParams((prev) => !prev)}
+              >
+                <span className="lab-advanced-label">
+                  <ChevronRight
+                    size={15}
+                    className={`lab-advanced-chevron ${showAdvancedParams ? "lab-advanced-chevron--open" : ""}`}
+                  />
+                  Advanced Model Parameters
+                </span>
+                <span className="lab-advanced-summary">
+                  Split {trainForm.testSize} · {trainForm.nEstimators} trees · Leaf {trainForm.minSamplesLeaf} · {trainForm.classWeight} · Seed {trainForm.randomState}
+                </span>
+              </button>
+
+              {showAdvancedParams && (
+                <div className="prediction-form-grid lab-advanced-grid">
+                  <label className="prediction-field">
+                    Test Split Ratio (0.10–0.40)
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.10"
+                      max="0.40"
+                      value={trainForm.testSize}
+                      onChange={(e) => setTrainForm((p) => ({ ...p, testSize: e.target.value }))}
+                    />
+                  </label>
+                  <label className="prediction-field">
+                    Trees (10–300)
+                    <input
+                      type="number"
+                      min="10"
+                      max="300"
+                      value={trainForm.nEstimators}
+                      onChange={(e) => setTrainForm((p) => ({ ...p, nEstimators: e.target.value }))}
+                    />
+                  </label>
+                  <label className="prediction-field">
+                    Min Samples Leaf (1–20)
+                    <input
+                      type="number"
+                      min="1"
+                      max="20"
+                      value={trainForm.minSamplesLeaf}
+                      onChange={(e) => setTrainForm((p) => ({ ...p, minSamplesLeaf: e.target.value }))}
+                    />
+                  </label>
+                  <label className="prediction-field">
+                    Class Weight
+                    <select
+                      value={trainForm.classWeight}
+                      onChange={(e) => setTrainForm((p) => ({ ...p, classWeight: e.target.value }))}
+                    >
+                      <option value="balanced">balanced</option>
+                      <option value="balanced_subsample">balanced_subsample</option>
+                    </select>
+                  </label>
+                  <label className="prediction-field">
+                    Random Seed
+                    <input
+                      type="number"
+                      min="0"
+                      value={trainForm.randomState}
+                      onChange={(e) => setTrainForm((p) => ({ ...p, randomState: e.target.value }))}
+                    />
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="explain-action-bar">
@@ -932,14 +949,14 @@ export default function CustomLabPage({
 
               <div className="lab-capability-strip">
                 <div className="lab-capability-card">
-                  <span>SHAP EXPLAINABILITY</span>
+                  <span>DIAGNOSTIC INSIGHTS</span>
                   <strong>
                     {inspectedModel.shap_supported
                       ? `Supported (${inspectedModel.encoded_feature_count} encoded features)`
                       : "Unsupported for this model"}
                   </strong>
                   {!inspectedModel.shap_supported && inspectedModel.shap_unsupported_reason && (
-                    <small>{inspectedModel.shap_unsupported_reason}</small>
+                    <small>{formatInsightsReason(inspectedModel.shap_unsupported_reason)}</small>
                   )}
                 </div>
 
@@ -1022,7 +1039,7 @@ export default function CustomLabPage({
         <div className="panel-heading">
           <div>
             <h3>4. Model Version Registry</h3>
-            <p>Switch cleanly between the preserved AI4I 2020 baseline and trained custom models</p>
+            <p>Switch between the AI4I baseline and trained custom models</p>
           </div>
           <span className="panel-icon"><BrainCircuit size={18} /></span>
         </div>
@@ -1039,7 +1056,7 @@ export default function CustomLabPage({
                   <th>Model</th>
                   <th>Dataset</th>
                   <th>Target</th>
-                  <th>SHAP</th>
+                  <th>Insights</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>

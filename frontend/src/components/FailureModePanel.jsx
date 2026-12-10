@@ -1,18 +1,23 @@
-import { AlertTriangle, CircleCheck, Layers, Info } from "lucide-react";
+import { AlertTriangle, CircleCheck, Layers } from "lucide-react";
 
 const RELIABILITY_META = {
   strong: {
-    label: "Strong Benchmark Signal",
+    label: "Strong Signal",
     badgeClass: "fm-reliability--strong",
   },
   weak: {
-    label: "Low Reliability · High False Positives",
+    label: "Low Reliability",
     badgeClass: "fm-reliability--weak",
   },
   unreliable: {
-    label: "Unreliable · Near-Random Signal",
+    label: "Unreliable Signal",
     badgeClass: "fm-reliability--unreliable",
   },
+};
+
+const CONCISE_MODE_WARNINGS = {
+  TWF: "Limited examples and weak prediction performance. Treat this result with caution.",
+  RNF: "Unpredictable random signal. Predictions are not actionable.",
 };
 
 export default function FailureModePanel({ data }) {
@@ -28,9 +33,9 @@ export default function FailureModePanel({ data }) {
     <div className="fm-section">
       <div className="fm-header">
         <div>
-          <h4>Multi-Label Failure Mode Analysis</h4>
+          <h4>Failure Mode Analysis</h4>
           <p>
-            Five independent binary Random Forest models · Active modes above threshold:{" "}
+            Independent non-exclusive estimates; modes may coexist · Active:{" "}
             <strong>
               {activeModes.length > 0 ? activeModes.join(", ") : "None"}
             </strong>
@@ -41,18 +46,11 @@ export default function FailureModePanel({ data }) {
         </span>
       </div>
 
-      <div className="fm-coexistence-note">
-        <Info size={16} />
-        <div>
-          <strong>Independent Non-Exclusive Estimates:</strong>{" "}
-          {data.coexistence_note}
-        </div>
-      </div>
-
       <div className="fm-list">
         {data.predictions.map((mode) => {
           const rel = RELIABILITY_META[mode.reliability] || RELIABILITY_META.weak;
           const isWeakOrUnreliable = mode.reliability !== "strong";
+          const warningMessage = CONCISE_MODE_WARNINGS[mode.code] || mode.warning;
 
           return (
             <div
@@ -65,10 +63,7 @@ export default function FailureModePanel({ data }) {
                   <div>
                     <div className="fm-mode-name">{mode.name}</div>
                     <div className="fm-mode-metrics">
-                      Test PR-AUC: <strong>{mode.test_pr_auc.toFixed(3)}</strong> ·
-                      Precision: <strong>{mode.test_precision.toFixed(3)}</strong> ·
-                      Recall: <strong>{mode.test_recall.toFixed(3)}</strong> ·
-                      Test positives: <strong>{mode.test_positive_count}</strong>
+                      PR-AUC <strong>{mode.test_pr_auc.toFixed(3)}</strong>
                     </div>
                   </div>
                 </div>
@@ -119,10 +114,10 @@ export default function FailureModePanel({ data }) {
                 </div>
               </div>
 
-              {mode.warning && (
+              {warningMessage && (
                 <div className="fm-mode-warning" role="note">
                   <AlertTriangle size={14} />
-                  <span>{mode.warning}</span>
+                  <span>{warningMessage}</span>
                 </div>
               )}
             </div>
@@ -131,7 +126,7 @@ export default function FailureModePanel({ data }) {
       </div>
 
       <div className="shap-disclaimer">
-        <AlertTriangle size={16} />
+        <AlertTriangle size={15} />
         <span>{data.synthetic_disclaimer}</span>
       </div>
     </div>

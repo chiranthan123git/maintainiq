@@ -7,12 +7,12 @@ export default function InputWarningsBanner({ warnings, inputStatus }) {
 
   const heading =
     inputStatus === "physically_inconsistent"
-      ? "Outside Expected Dataset Relationship (Physically Inconsistent Input):"
-      : "Out-of-Distribution Input Notice:";
+      ? "Physically Inconsistent Input"
+      : "Out-of-Distribution Input";
 
   return (
     <div className="risk-advisory-panel" role="alert">
-      <AlertTriangle size={17} />
+      <AlertTriangle size={16} />
       <div>
         <strong>{heading}</strong>
         {warnings.map((warning, idx) => (

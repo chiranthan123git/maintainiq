@@ -124,34 +124,29 @@ export default function DataAnalyticsPage({ apiBaseUrl, activeContext }) {
           <div>
             <h3>On-Demand Dataset Analytics</h3>
             <p>
-              Compute distributions, class balance, and feature comparisons dynamically for the active dataset.
+              Inspect distributions, class balance, and feature comparisons for the active dataset.
             </p>
           </div>
           <span className="panel-icon"><ChartNoAxesCombined size={20} /></span>
         </div>
 
-        <div className="analytics-intro-meta">
-          <div className="analytics-intro-stat">
-            <span>ACTIVE DATASET</span>
-            <strong>{activeContext.dataset_name} (v{activeContext.dataset_version})</strong>
-          </div>
-          <div className="analytics-intro-stat">
-            <span>ACTIVE MODEL</span>
-            <strong>{activeContext.model_name} ({activeContext.model_version})</strong>
-          </div>
-          <div className="analytics-intro-stat">
-            <span>TARGET CLASSES</span>
-            <strong>
-              {activeContext.negative_label} vs {activeContext.positive_label}
-            </strong>
-          </div>
-          <div className="analytics-intro-stat">
-            <span>INCLUDED SCOPE</span>
+        <div className="analytics-intro-summary">
+          <span>
+            Dataset: <strong>{activeContext.dataset_name} (v{activeContext.dataset_version})</strong>
+          </span>
+          <span>
+            Model: <strong>{activeContext.model_name} ({activeContext.model_version})</strong>
+          </span>
+          <span>
+            Target: <strong>{activeContext.positive_label} vs {activeContext.negative_label}</strong>
+          </span>
+          <span>
+            Scope:{" "}
             <strong>
               {numericCount} numeric{catCount > 0 ? ` · ${catCount} categorical` : ""}
-              {activeContext.is_baseline ? " · AI4I failure modes" : ""}
+              {activeContext.is_baseline ? " · failure modes" : ""}
             </strong>
-          </div>
+          </span>
         </div>
 
         <div className="analytics-intro-actions">
@@ -231,10 +226,7 @@ export default function DataAnalyticsPage({ apiBaseUrl, activeContext }) {
           <strong>
             {data.dataset_name} (v{data.dataset_version}) · Target: {data.target_column}
           </strong>
-          <span>
-            Generated {formatTimestamp(data.computed_at)}
-            {data.cached ? " · Cached snapshot" : ""}
-          </span>
+          <span>Updated {formatTimestamp(data.computed_at)}</span>
         </div>
         <button
           type="button"
@@ -453,7 +445,7 @@ export default function DataAnalyticsPage({ apiBaseUrl, activeContext }) {
           <div className="panel-heading">
             <div>
               <h3>Numeric Feature Distributions &amp; Class Comparison</h3>
-              <p>Empirical histograms and {data.negative_label} vs {data.positive_label} summary metrics</p>
+              <p>Histograms and {data.negative_label} vs {data.positive_label} summary metrics</p>
             </div>
             <span className="panel-icon"><Gauge size={18} /></span>
           </div>
@@ -571,11 +563,9 @@ export default function DataAnalyticsPage({ apiBaseUrl, activeContext }) {
       )}
 
       {numericFeatures.length === 0 && categoricalBreakdowns.length === 0 && (
-        <section className="panel analytics-panel">
-          <div className="analytics-empty-note">
-            No numeric or low-cardinality categorical feature distributions are supported for the current dataset.
-          </div>
-        </section>
+        <div className="analytics-empty-note">
+          No numeric or low-cardinality categorical distributions are available for this dataset.
+        </div>
       )}
 
       {failureModes && (
@@ -584,8 +574,8 @@ export default function DataAnalyticsPage({ apiBaseUrl, activeContext }) {
             <div>
               <h3>AI4I 2020 Failure Mode Breakdown</h3>
               <p>
-                {Number(data.total_mode_events ?? 0).toLocaleString("en-IN")} total failure-mode occurrences across{" "}
-                {data.failure_records.toLocaleString("en-IN")} failed records (modes can coexist)
+                {Number(data.total_mode_events ?? 0).toLocaleString("en-IN")} occurrences across{" "}
+                {data.failure_records.toLocaleString("en-IN")} failures (modes may coexist)
               </p>
             </div>
             <span className="panel-icon"><AlertTriangle size={18} /></span>

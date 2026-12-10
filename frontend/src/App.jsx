@@ -46,6 +46,13 @@ const DEFAULT_AI4I_FORM = {
 };
 
 
+function formatInsightsReason(reason) {
+  if (!reason) return "";
+  return String(reason)
+    .replace(/\bSHAP explainability\b/gi, "Diagnostic Insights")
+    .replace(/\bSHAP\b/g, "Diagnostic Insights");
+}
+
 function DonutTooltip({ active, payload, totalRecords }) {
   if (!active || !Array.isArray(payload) || payload.length === 0) {
     return null;
@@ -201,7 +208,7 @@ function PredictionPage({ activeContext }) {
       if (!response.ok) {
         const message = await readApiErrorMessage(
           response,
-          "SHAP explanation request failed"
+          "Diagnostic insights request failed"
         );
         throw new Error(message);
       }
@@ -220,7 +227,7 @@ function PredictionPage({ activeContext }) {
         setExplainError(
           err instanceof Error && err.message
             ? err.message
-            : "SHAP explanation request failed."
+            : "Diagnostic insights request failed."
         );
       }
     } finally {
@@ -316,8 +323,8 @@ function PredictionPage({ activeContext }) {
           <h3>{isBaseline ? "Machine Failure Prediction" : "Custom Model Prediction"}</h3>
           <p>
             {activeContext
-              ? `Active model: ${activeContext.model_name} (${activeContext.model_version}) on ${activeContext.dataset_name} (v${activeContext.dataset_version}) · Target: ${activeContext.target_column}`
-              : "Enter machine operating parameters to assess equipment health"}
+              ? `${activeContext.model_name} · Target: ${activeContext.target_column}`
+              : "Enter operating parameters to evaluate"}
           </p>
         </div>
         <span className="panel-icon"><Cpu size={20} /></span>
@@ -417,23 +424,11 @@ function PredictionPage({ activeContext }) {
       {result && (
         <div className="prediction-result">
 
-          <div className="result-heading">
-            <div>
-              <h3>Prediction Result</h3>
-              <p>
-                {activeContext
-                  ? `${activeContext.model_name} (${activeContext.model_version}) · ${activeContext.algorithm}`
-                  : "Random Forest model analysis"}
-              </p>
-            </div>
-            <span className="panel-icon"><Activity size={19} /></span>
-          </div>
-
           <div className={`result-status ${isPositivePrediction || result.input_status === "physically_inconsistent" ? "failure" : "normal"}`}>
             <div className="result-status-icon">
               {isPositivePrediction || result.input_status === "physically_inconsistent"
-                ? <AlertTriangle size={23} />
-                : <CircleCheck size={23} />}
+                ? <AlertTriangle size={22} />
+                : <CircleCheck size={22} />}
             </div>
 
             <div>
@@ -443,31 +438,24 @@ function PredictionPage({ activeContext }) {
                     isPositivePrediction
                       ? "Potential Machine Failure Detected"
                       : result.input_status === "physically_inconsistent"
-                        ? "Normal Model Output — Outside Expected Dataset Relationship"
+                        ? "Normal Model Output — Outside Dataset Relationship"
                         : result.input_status === "out_of_distribution"
-                          ? "Machine Operating Normally (Out-of-Distribution Input)"
+                          ? "Normal Operation (Out-of-Distribution Input)"
                           : "Machine Operating Normally"
                   )
                   : (
                     `Predicted ${result.target_column || "Target"}: ${result.predicted_label || posLabelDisplay}${
-                      result.input_status === "out_of_distribution" ? " (Out-of-Distribution Input)" : ""
+                      result.input_status === "out_of_distribution" ? " (Out-of-Distribution)" : ""
                     }`
                   )}
               </h2>
               <span>
-                {isBaseline
-                  ? (
-                    isPositivePrediction
-                      ? "The model has identified a potential failure condition."
-                      : result.input_status === "physically_inconsistent"
-                        ? "Raw model prediction is Normal, but inputs violate the expected temperature relationship in the AI4I 2020 dataset."
-                        : result.input_status === "out_of_distribution"
-                          ? "The model predicts normal operation, though one or more inputs fall outside observed AI4I 2020 ranges."
-                          : "The model predicts normal machine operation."
-                  )
-                  : (
-                    `Model estimate against threshold ${(result.threshold_used * 100).toFixed(0)}% using ${result.model_name || activeContext?.model_name} (${result.model_version || activeContext?.model_version}).`
-                  )}
+                Decision threshold {(Number(result.threshold_used ?? 0.5) * 100).toFixed(0)}%
+                {isBaseline && result.input_status === "physically_inconsistent"
+                  ? " · Inputs violate expected temperature relation"
+                  : result.input_status === "out_of_distribution"
+                    ? " · Input outside observed range"
+                    : ""}
               </span>
             </div>
           </div>
@@ -500,7 +488,7 @@ function PredictionPage({ activeContext }) {
 
           <div className="result-footer">
             {isBaseline ? (
-              <span>Product Type: <strong>{result.product_type}</strong></span>
+              <span>Type: <strong>{result.product_type}</strong></span>
             ) : (
               <span>Dataset: <strong>{result.dataset_name} (v{result.dataset_version})</strong></span>
             )}
@@ -512,19 +500,16 @@ function PredictionPage({ activeContext }) {
             </span>
             {result.history_saved && result.prediction_id && (
               <span>
-                History Record: <strong>{result.prediction_id}</strong>
+                ID: <strong>{result.prediction_id}</strong>
               </span>
             )}
           </div>
 
           {result.history_saved === false && result.history_error && (
             <div className="risk-advisory-panel" role="alert">
-              <AlertTriangle size={17} />
+              <AlertTriangle size={16} />
               <div>
-                <strong>Prediction History Notice:</strong>
-                <div>
-                  Prediction completed, but failed to persist in Prediction History: {result.history_error}
-                </div>
+                <strong>History Save Failed:</strong> {result.history_error}
               </div>
             </div>
           )}
@@ -540,14 +525,14 @@ function PredictionPage({ activeContext }) {
               className="explain-button"
               onClick={handleExplain}
               disabled={explainLoading || !predictedPayload || !shapAllowed}
-              title={!shapAllowed ? (activeContext?.shap_unsupported_reason || "SHAP unavailable for this model") : undefined}
+              title={!shapAllowed ? (formatInsightsReason(activeContext?.shap_unsupported_reason) || "Diagnostic insights unavailable for this model") : undefined}
             >
               <BrainCircuit size={16} />
               {explainLoading
-                ? "Computing SHAP Explanation..."
+                ? "Generating Diagnostic Insights..."
                 : explanation
-                  ? "Refresh SHAP Explanation"
-                  : "Explain Prediction (SHAP)"}
+                  ? "Refresh Diagnostic Insights"
+                  : "Diagnostic Insights"}
             </button>
 
             <button
@@ -581,35 +566,39 @@ function PredictionPage({ activeContext }) {
             </button>
           </div>
 
-          {(!result.history_saved || !predictionId) && (
-            <div className="capability-disabled-note" role="note">
-              <Info size={15} />
-              <span>
-                <strong>PDF Report Disabled:</strong> Report generation requires a persisted record in Prediction History so report metrics remain verified.
-              </span>
+          {((!result.history_saved || !predictionId) ||
+            (!shapAllowed && activeContext?.shap_unsupported_reason) ||
+            (!failureModesAllowed && activeContext?.failure_modes_unsupported_reason)) && (
+            <div className="capability-hints-row" role="note">
+              {(!result.history_saved || !predictionId) && (
+                <span className="capability-hint-item">
+                  <Info size={14} />
+                  <span>
+                    <strong>PDF Disabled:</strong> Requires a saved record in Prediction History.
+                  </span>
+                </span>
+              )}
+              {!shapAllowed && activeContext?.shap_unsupported_reason && (
+                <span className="capability-hint-item">
+                  <Info size={14} />
+                  <span>
+                    <strong>Diagnostic Insights Disabled:</strong> {formatInsightsReason(activeContext.shap_unsupported_reason)}
+                  </span>
+                </span>
+              )}
+              {!failureModesAllowed && activeContext?.failure_modes_unsupported_reason && (
+                <span className="capability-hint-item">
+                  <Info size={14} />
+                  <span>
+                    <strong>Failure Modes Unavailable:</strong> {activeContext.failure_modes_unsupported_reason}
+                  </span>
+                </span>
+              )}
             </div>
           )}
 
           {pdfError && (
             <div className="prediction-error">{pdfError}</div>
-          )}
-
-          {!shapAllowed && activeContext?.shap_unsupported_reason && (
-            <div className="capability-disabled-note" role="note">
-              <Info size={15} />
-              <span>
-                <strong>SHAP Disabled:</strong> {activeContext.shap_unsupported_reason}
-              </span>
-            </div>
-          )}
-
-          {!failureModesAllowed && activeContext?.failure_modes_unsupported_reason && (
-            <div className="capability-disabled-note" role="note">
-              <Info size={15} />
-              <span>
-                <strong>Failure-Mode Analysis Unavailable:</strong> {activeContext.failure_modes_unsupported_reason}
-              </span>
-            </div>
           )}
 
           {explainError && (
@@ -782,7 +771,6 @@ function App() {
             <div className="footer-avatar"><Wrench size={15} /></div>
             <div>
               <strong>Predictive Maintenance</strong>
-              <span>Project workspace</span>
             </div>
           </div>
         </div>
@@ -833,12 +821,14 @@ function App() {
               <h1>{activePage}</h1>
               <p>
                 {activePage === "Overview"
-                  ? "Monitor active dataset summary, class balance, and held-out model performance."
-                  : activePage === "Prediction History"
-                    ? "Browse saved predictions, model/dataset snapshots, SHAP explanations, and failure-mode results."
-                    : activePage === "Custom Dataset Lab"
-                      ? "Upload CSV datasets, validate target & features, train Random Forest models, and switch active models."
-                      : `Explore ${activePage.toLowerCase()} for the active predictive maintenance model.`}
+                  ? "Active dataset class balance and held-out model evaluation."
+                  : activePage === "Predictions"
+                    ? "Evaluate machine parameters with the active model."
+                    : activePage === "Prediction History"
+                      ? "Saved prediction snapshots and downloadable reports."
+                      : activePage === "Custom Dataset Lab"
+                        ? "Upload CSV data, train classifiers, and switch models."
+                        : "On-demand dataset distributions and target comparisons."}
               </p>
             </div>
             <div className="date-label">
@@ -971,9 +961,7 @@ function App() {
                     <div className="panel-heading">
                       <div>
                         <h3>Model Performance</h3>
-                        <p>
-                          {overviewData.model_name} ({overviewData.model_version}) · Held-out test set
-                        </p>
+                        <p>Held-out test evaluation</p>
                       </div>
                       <span className="panel-icon"><Gauge size={18} /></span>
                     </div>
@@ -1009,12 +997,12 @@ function App() {
                       </div>
                     </div>
 
-                    <div className="performance-note">
-                      <AlertTriangle size={15} />
-                      {overviewData.warnings?.length > 0
-                        ? overviewData.warnings[0].message
-                        : "Precision and recall matter because minority failure cases are rare."}
-                    </div>
+                    {overviewData.warnings?.length > 0 && (
+                      <div className="performance-note">
+                        <AlertTriangle size={15} />
+                        {overviewData.warnings[0].message}
+                      </div>
+                    )}
                   </div>
                 </section>
 
@@ -1023,7 +1011,7 @@ function App() {
                     <div>
                       <h3>Confusion Matrix</h3>
                       <p>
-                        {overviewData.model_name} ({overviewData.model_version}) · Held-out test set (
+                        Held-out test set (
                         {typeof activeTestRows === "number" ? activeTestRows.toLocaleString("en-IN") : activeTestRows} records)
                       </p>
                     </div>
@@ -1058,9 +1046,11 @@ function App() {
                     </div>
                   </div>
 
-                  <div className="performance-note">
-                    <AlertTriangle size={15} />
-                    The model missed {Number(activeConfusion.fn ?? 0).toLocaleString("en-IN")} actual {posLabel} case(s) and generated {Number(activeConfusion.fp ?? 0).toLocaleString("en-IN")} false positive(s).
+                  <div className="confusion-summary">
+                    <span>
+                      Missed {Number(activeConfusion.fn ?? 0).toLocaleString("en-IN")} {posLabel} ·{" "}
+                      {Number(activeConfusion.fp ?? 0).toLocaleString("en-IN")} false positive(s)
+                    </span>
                   </div>
                 </section>
               </>
